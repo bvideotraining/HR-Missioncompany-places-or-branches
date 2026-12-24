@@ -1,0 +1,442 @@
+{
+  "entities": {
+    "AuthLink": {
+      "title": "Auth Link",
+      "description": "Maps a verified Firebase Auth UID to an application user ID and role for rule-level RBAC.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "role": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "status": { "type": "string", "enum": ["PENDING_OTP", "PENDING_APPROVAL", "ACTIVE", "SUSPENDED", "ARCHIVED"] },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 40 }
+      },
+      "required": ["uid", "userId", "email", "role", "status", "updatedAt"]
+    },
+    "PublicStatus": {
+      "title": "Public Initialization Status",
+      "description": "Non-PII singleton configuration indicating initial Super Admin bootstrap and whether public self-registration is enabled.",
+      "type": "object",
+      "properties": {
+        "initialized": { "type": "boolean" },
+        "registrationEnabled": { "type": "boolean" },
+        "adminUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 40 }
+      },
+      "required": ["initialized", "updatedAt"]
+    },
+    "AppBranding": {
+      "title": "Application Branding & Theme",
+      "description": "Non-PII singleton branding configuration for app name, slogan, logo, and daylight color scheme.",
+      "type": "object",
+      "properties": {
+        "appNameEn": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "appNameAr": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "sloganEn": { "type": "string", "maxLength": 120 },
+        "sloganAr": { "type": "string", "maxLength": 120 },
+        "logoDataUrl": { "type": "string", "maxLength": 90000 },
+        "primaryColor": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+        "primaryHoverColor": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+        "accentSoftColor": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+        "canvasColor": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 40 }
+      },
+      "required": ["appNameEn", "appNameAr", "sloganEn", "sloganAr", "primaryColor", "primaryHoverColor", "accentSoftColor", "canvasColor", "updatedAt"]
+    },
+    "UsernameMapping": {
+      "title": "Username Login Handle Mapping",
+      "description": "Maps normalized username to non-PII internal Firebase Auth handle and userId.",
+      "type": "object",
+      "properties": {
+        "username": { "type": "string", "minLength": 3, "maxLength": 40, "pattern": "^[a-z0-9._-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authEmail": { "type": "string", "format": "email", "maxLength": 160 },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 40 }
+      },
+      "required": ["username", "userId", "authEmail", "updatedAt"]
+    },
+    "PasswordResetRequest": {
+      "title": "Password Reset Request",
+      "description": "Admin-reviewed password reset ticket submitted by username.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 3, "maxLength": 40, "pattern": "^[a-z0-9._-]+$" },
+        "note": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["OPEN", "RESOLVED"] },
+        "requestedAt": { "type": "string", "format": "date-time", "maxLength": 40 },
+        "resolvedAt": { "type": "string", "format": "date-time", "maxLength": 40 }
+      },
+      "required": ["id", "username", "note", "status", "requestedAt"]
+    },
+    "MetaState": {
+      "title": "Workspace Metadata",
+      "description": "Tracks one-time database seeding flag and monotonic counters.",
+      "type": "object",
+      "properties": {
+        "seeded": { "type": "boolean" },
+        "nextAuditId": { "type": "integer" },
+        "nextMissionSeq": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 40 }
+      },
+      "required": ["seeded", "nextAuditId", "nextMissionSeq", "updatedAt"]
+    },
+    "WorkerCategoryPolicy": {
+      "title": "Worker Category Policy",
+      "description": "Tracking intervals and proof requirements per field worker category.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "code": { "type": "string", "enum": ["DRIVER", "ADMIN_REP", "PROCUREMENT", "FIELD_LABOR", "WHITE_COLLAR"] },
+        "nameAr": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "nameEn": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "movingPingIntervalSec": { "type": "integer" },
+        "stationaryPingIntervalSec": { "type": "integer" },
+        "requireGeofenceCheckin": { "type": "boolean" },
+        "requirePhotoProof": { "type": "boolean" },
+        "requireWeatherSnapshot": { "type": "boolean" },
+        "defaultGeofenceM": { "type": "integer" },
+        "colorHex": { "type": "string", "maxLength": 16, "pattern": "^#[0-9a-fA-F]{6}$" },
+        "descriptionAr": { "type": "string", "maxLength": 400 },
+        "descriptionEn": { "type": "string", "maxLength": 400 }
+      },
+      "required": ["id", "code", "nameAr", "nameEn", "movingPingIntervalSec", "stationaryPingIntervalSec", "requireGeofenceCheckin", "requirePhotoProof", "requireWeatherSnapshot", "defaultGeofenceM", "colorHex", "descriptionAr", "descriptionEn"]
+    },
+    "Permission": {
+      "title": "RBAC Permission",
+      "description": "Catalog entry defining an atomic FieldMission capability.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 2, "maxLength": 80, "pattern": "^[A-Z0-9_]+$" },
+        "domain": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "nameAr": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "nameEn": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "descriptionAr": { "type": "string", "maxLength": 400 },
+        "descriptionEn": { "type": "string", "maxLength": 400 }
+      },
+      "required": ["id", "code", "domain", "nameAr", "nameEn", "descriptionAr", "descriptionEn"]
+    },
+    "Role": {
+      "title": "RBAC Role",
+      "description": "Role definition with bounded list of permission bindings.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[A-Z0-9_]+$" },
+        "nameAr": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "nameEn": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "hierarchyLevel": { "type": "integer" },
+        "isSystem": { "type": "boolean" },
+        "permissions": { "type": "array", "description": "Bounded <= 60 permission bindings." }
+      },
+      "required": ["id", "code", "nameAr", "nameEn", "hierarchyLevel", "permissions"]
+    },
+    "User": {
+      "title": "User Account",
+      "description": "FieldMission user profile, RBAC role assignment, and device binding (contains PII; isolated to owner, direct manager, or super admin).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authUid": { "type": "string", "maxLength": 128 },
+        "username": { "type": "string", "minLength": 3, "maxLength": 40, "pattern": "^[a-z0-9._-]+$" },
+        "employeeCode": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "fullNameAr": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "fullNameEn": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "mobileNumber": { "type": "string", "pattern": "^\\+[1-9][0-9]{7,14}$", "maxLength": 20 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "role": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "workerCategory": { "type": "string", "enum": ["DRIVER", "ADMIN_REP", "PROCUREMENT", "FIELD_LABOR", "WHITE_COLLAR"] },
+        "departmentCode": { "type": "string", "maxLength": 64 },
+        "departmentNameAr": { "type": "string", "maxLength": 120 },
+        "departmentNameEn": { "type": "string", "maxLength": 120 },
+        "jobTitleId": { "type": "string", "maxLength": 128 },
+        "jobTitleCode": { "type": "string", "maxLength": 64 },
+        "jobTitleNameAr": { "type": "string", "maxLength": 120 },
+        "jobTitleNameEn": { "type": "string", "maxLength": 120 },
+        "managerId": { "type": "string", "maxLength": 128 },
+        "preferredLocale": { "type": "string", "enum": ["ar", "en"] },
+        "status": { "type": "string", "enum": ["PENDING_OTP", "PENDING_APPROVAL", "ACTIVE", "SUSPENDED", "ARCHIVED"] },
+        "biometricEnrolled": { "type": "boolean" },
+        "strongBoxBacked": { "type": "boolean" },
+        "deviceId": { "type": "string", "maxLength": 128 },
+        "deviceModel": { "type": "string", "maxLength": 120 },
+        "deviceRevokedAt": { "type": "string", "maxLength": 40 },
+        "lastSeenAt": { "type": "string", "format": "date-time", "maxLength": 40 },
+        "customPermissions": { "type": "array", "description": "Bounded <= 60 custom permission IDs." },
+        "hasPassword": { "type": "boolean" },
+        "passwordResetRequestedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["id", "username", "employeeCode", "fullNameAr", "fullNameEn", "mobileNumber", "email", "role", "workerCategory", "departmentCode", "departmentNameAr", "departmentNameEn", "preferredLocale", "status", "biometricEnrolled", "strongBoxBacked", "lastSeenAt"]
+    },
+    "Mission": {
+      "title": "Field Mission",
+      "description": "Assigned field mission with Egypt destination coordinates and bounded status history.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "referenceCode": { "type": "string", "minLength": 3, "maxLength": 40 },
+        "titleAr": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "titleEn": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "descriptionAr": { "type": "string", "maxLength": 1000 },
+        "descriptionEn": { "type": "string", "maxLength": 1000 },
+        "employeeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "managerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "destinationLat": { "type": "number" },
+        "destinationLng": { "type": "number" },
+        "destinationAddressAr": { "type": "string", "maxLength": 300 },
+        "destinationAddressEn": { "type": "string", "maxLength": 300 },
+        "geofenceRadiusM": { "type": "integer" },
+        "priority": { "type": "string", "enum": ["LOW", "NORMAL", "HIGH", "URGENT"] },
+        "status": { "type": "string", "enum": ["DRAFT", "PENDING_APPROVAL", "APPROVED", "EN_ROUTE", "ARRIVED", "IN_PROGRESS", "COMPLETED", "CANCELLED", "REJECTED"] },
+        "scheduledStartAt": { "type": "string", "maxLength": 40 },
+        "scheduledEndAt": { "type": "string", "maxLength": 40 },
+        "startedAt": { "type": "string", "maxLength": 40 },
+        "completedAt": { "type": "string", "maxLength": 40 },
+        "history": { "type": "array", "description": "Bounded <= 50 status transition entries." }
+      },
+      "required": ["id", "referenceCode", "titleAr", "titleEn", "descriptionAr", "descriptionEn", "employeeId", "managerId", "createdBy", "destinationLat", "destinationLng", "destinationAddressAr", "destinationAddressEn", "geofenceRadiusM", "priority", "status", "scheduledStartAt", "scheduledEndAt", "history"]
+    },
+    "Branch": {
+      "title": "Registered Branch or Site",
+      "description": "Company registered branch, site, HQ, warehouse, or project location in Egypt usable as a mission destination.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "nameAr": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "nameEn": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "siteType": { "type": "string", "enum": ["HQ", "BRANCH", "SITE", "WAREHOUSE", "PROJECT"] },
+        "cityAr": { "type": "string", "maxLength": 100 },
+        "cityEn": { "type": "string", "maxLength": 100 },
+        "addressAr": { "type": "string", "maxLength": 300 },
+        "addressEn": { "type": "string", "maxLength": 300 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "geofenceRadiusM": { "type": "integer" },
+        "isActive": { "type": "boolean" }
+      },
+      "required": ["id", "code", "nameAr", "nameEn", "addressAr", "addressEn", "lat", "lng", "geofenceRadiusM", "isActive"]
+    },
+    "Department": {
+      "title": "Organization Department",
+      "description": "Company department managed by a designated head manager.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[A-Z0-9_\\-]+$" },
+        "nameAr": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "nameEn": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "managerId": { "type": "string", "maxLength": 128 },
+        "isActive": { "type": "boolean" }
+      },
+      "required": ["id", "code", "nameAr", "nameEn", "isActive"]
+    },
+    "JobTitle": {
+      "title": "Job Title",
+      "description": "Standardized bilingual job title optionally linked to a department.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[A-Z0-9_\\-]+$" },
+        "nameAr": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "nameEn": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "departmentCode": { "type": "string", "maxLength": 64 },
+        "isActive": { "type": "boolean" }
+      },
+      "required": ["id", "code", "nameAr", "nameEn", "isActive"]
+    },
+    "ShiftSchedule": {
+      "title": "Shift Schedule",
+      "description": "Work shift schedule assigned either to a department or to an individual employee.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[A-Z0-9_\\-]+$" },
+        "nameAr": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "nameEn": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "targetType": { "type": "string", "enum": ["DEPARTMENT", "EMPLOYEE"] },
+        "departmentCode": { "type": "string", "maxLength": 64 },
+        "employeeId": { "type": "string", "maxLength": 128 },
+        "startTime": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
+        "endTime": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
+        "gracePeriodMin": { "type": "integer" },
+        "workingDays": { "type": "array", "description": "Bounded 1..7 weekday codes (SUN..SAT)." },
+        "isOvernight": { "type": "boolean" },
+        "isActive": { "type": "boolean" },
+        "notes": { "type": "string", "maxLength": 300 }
+      },
+      "required": ["id", "code", "nameAr", "nameEn", "targetType", "startTime", "endTime", "gracePeriodMin", "workingDays", "isOvernight", "isActive"]
+    },
+    "AttendanceEvent": {
+      "title": "Attendance Event",
+      "description": "Egypt check-in or check-out event with weather snapshot and optional photo proof name.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "idempotencyKey": { "type": "string", "minLength": 8, "maxLength": 128 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "managerId": { "type": "string", "maxLength": 128 },
+        "workerCategory": { "type": "string", "enum": ["DRIVER", "ADMIN_REP", "PROCUREMENT", "FIELD_LABOR", "WHITE_COLLAR"] },
+        "missionId": { "type": "string", "maxLength": 128 },
+        "eventType": { "type": "string", "enum": ["CHECK_IN", "CHECK_OUT"] },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "accuracyM": { "type": "number" },
+        "addressLabelAr": { "type": "string", "maxLength": 300 },
+        "addressLabelEn": { "type": "string", "maxLength": 300 },
+        "distanceFromTargetM": { "type": "number" },
+        "withinGeofence": { "type": "boolean" },
+        "weather": { "type": "object" },
+        "capturedAtClient": { "type": "string", "maxLength": 40 },
+        "recordedAtServer": { "type": "string", "maxLength": 40 },
+        "timezone": { "type": "string", "maxLength": 64 },
+        "isMockLocation": { "type": "boolean" },
+        "syncState": { "type": "string", "enum": ["SYNCED", "OFFLINE_QUEUED", "FLAGGED"] },
+        "photoProofName": { "type": "string", "maxLength": 200 },
+        "notes": { "type": "string", "maxLength": 600 },
+        "shiftDurationMinutes": { "type": "integer" }
+      },
+      "required": ["id", "idempotencyKey", "userId", "workerCategory", "eventType", "lat", "lng", "accuracyM", "addressLabelAr", "addressLabelEn", "weather", "capturedAtClient", "recordedAtServer", "timezone", "isMockLocation", "syncState", "notes"]
+    },
+    "LivePosition": {
+      "title": "Live Employee Position",
+      "description": "Latest live telemetry point per field employee inside Egypt.",
+      "type": "object",
+      "properties": {
+        "employeeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "managerId": { "type": "string", "maxLength": 128 },
+        "workerCategory": { "type": "string", "enum": ["DRIVER", "ADMIN_REP", "PROCUREMENT", "FIELD_LABOR", "WHITE_COLLAR"] },
+        "missionId": { "type": "string", "maxLength": 128 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "speedMps": { "type": "number" },
+        "bearingDeg": { "type": "number" },
+        "batteryPct": { "type": "number" },
+        "accuracyM": { "type": "number" },
+        "status": { "type": "string", "maxLength": 40 },
+        "lastWeatherTempC": { "type": "number" },
+        "lastWeatherConditionAr": { "type": "string", "maxLength": 120 },
+        "lastWeatherConditionEn": { "type": "string", "maxLength": 120 },
+        "isSevereWeather": { "type": "boolean" },
+        "isMockLocation": { "type": "boolean" },
+        "withinGeofence": { "type": "boolean" },
+        "distanceFromTargetM": { "type": "number" },
+        "recordedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["employeeId", "workerCategory", "lat", "lng", "speedMps", "bearingDeg", "batteryPct", "accuracyM", "status", "lastWeatherTempC", "lastWeatherConditionAr", "lastWeatherConditionEn", "isSevereWeather", "isMockLocation", "withinGeofence", "recordedAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Bilingual operational alert or approval notification.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "eventType": { "type": "string", "maxLength": 80 },
+        "titleAr": { "type": "string", "maxLength": 200 },
+        "titleEn": { "type": "string", "maxLength": 200 },
+        "bodyAr": { "type": "string", "maxLength": 600 },
+        "bodyEn": { "type": "string", "maxLength": 600 },
+        "readAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["id", "recipientId", "eventType", "titleAr", "titleEn", "bodyAr", "bodyEn", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "Audit Log Entry",
+      "description": "Append-only immutable audit log entry readable only by SUPER_ADMIN.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "actorId": { "type": "string", "maxLength": 128 },
+        "actorAuthUid": { "type": "string", "maxLength": 128 },
+        "actorName": { "type": "string", "maxLength": 160 },
+        "action": { "type": "string", "maxLength": 80 },
+        "entityType": { "type": "string", "maxLength": 80 },
+        "entityId": { "type": "string", "maxLength": 128 },
+        "ipAddress": { "type": "string", "maxLength": 64 },
+        "summaryAr": { "type": "string", "maxLength": 500 },
+        "summaryEn": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["id", "actorAuthUid", "actorName", "action", "entityType", "entityId", "ipAddress", "summaryAr", "summaryEn", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/fm_public/{docId}": {
+      "schema": { "$ref": "#/entities/PublicStatus" },
+      "description": "Public initialization status flag (docId=status) and app branding/theme config (docId=branding); no PII."
+    },
+    "/fm_usernames/{username}": {
+      "schema": { "$ref": "#/entities/UsernameMapping" },
+      "description": "Username to internal auth handle lookup (single-doc get only; no list enumeration)."
+    },
+    "/fm_password_resets/{requestId}": {
+      "schema": { "$ref": "#/entities/PasswordResetRequest" },
+      "description": "Username-verified password reset requests reviewed by SUPER_ADMIN."
+    },
+    "/fm_auth_links/{uid}": {
+      "schema": { "$ref": "#/entities/AuthLink" },
+      "description": "Firebase Auth UID to FieldMission user record & role mapping."
+    },
+    "/fm_meta/{docId}": {
+      "schema": { "$ref": "#/entities/MetaState" },
+      "description": "Workspace bootstrap flag and sequence counters."
+    },
+    "/fm_categories/{categoryCode}": {
+      "schema": { "$ref": "#/entities/WorkerCategoryPolicy" },
+      "description": "Worker category tracking & verification policies."
+    },
+    "/fm_permissions/{permId}": {
+      "schema": { "$ref": "#/entities/Permission" },
+      "description": "RBAC permission catalog entries."
+    },
+    "/fm_roles/{roleId}": {
+      "schema": { "$ref": "#/entities/Role" },
+      "description": "RBAC roles and permission bindings."
+    },
+    "/fm_users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "User accounts, roles, permissions, and devices (PII restricted)."
+    },
+    "/fm_missions/{missionId}": {
+      "schema": { "$ref": "#/entities/Mission" },
+      "description": "Field missions scoped by employee, direct manager, or super admin."
+    },
+    "/fm_branches/{branchId}": {
+      "schema": { "$ref": "#/entities/Branch" },
+      "description": "Registered company branches inside Egypt selectable as mission destinations."
+    },
+    "/fm_departments/{deptId}": {
+      "schema": { "$ref": "#/entities/Department" },
+      "description": "Organization departments assignable to users, job titles, and managers."
+    },
+    "/fm_job_titles/{titleId}": {
+      "schema": { "$ref": "#/entities/JobTitle" },
+      "description": "Organization job titles assignable to users and optionally linked to departments."
+    },
+    "/fm_shift_schedules/{shiftId}": {
+      "schema": { "$ref": "#/entities/ShiftSchedule" },
+      "description": "Work shift schedules assigned per department or per individual employee."
+    },
+    "/fm_attendance/{attendanceId}": {
+      "schema": { "$ref": "#/entities/AttendanceEvent" },
+      "description": "Check-in/check-out attendance events inside Egypt."
+    },
+    "/fm_live_positions/{employeeId}": {
+      "schema": { "$ref": "#/entities/LivePosition" },
+      "description": "Latest live telemetry point for each field employee."
+    },
+    "/fm_notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "Bilingual notifications inbox."
+    },
+    "/fm_audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Append-only immutable audit log (SUPER_ADMIN read only)."
+    }
+  }
+}

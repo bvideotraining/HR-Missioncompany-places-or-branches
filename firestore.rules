@@ -1,0 +1,805 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidUsernameKey(key) {
+      return key is string && key.size() >= 3 && key.size() <= 40 && key.matches('^[a-z0-9._-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isSystemBootstrapped() {
+      return exists(/databases/$(database)/documents/fm_public/status);
+    }
+
+    function isSelfRegistrationEnabled() {
+      return isSystemBootstrapped() && (
+        !('registrationEnabled' in get(/databases/$(database)/documents/fm_public/status).data) ||
+        get(/databases/$(database)/documents/fm_public/status).data.registrationEnabled == true
+      );
+    }
+
+    function hasAuthLink() {
+      return isSignedIn() && exists(/databases/$(database)/documents/fm_auth_links/$(request.auth.uid));
+    }
+
+    function authLink() {
+      return get(/databases/$(database)/documents/fm_auth_links/$(request.auth.uid)).data;
+    }
+
+    function myUserId() {
+      return hasAuthLink() ? authLink().userId : '';
+    }
+
+    function isAuthLinkAdmin(link) {
+      return link.status == 'ACTIVE' && link.role == 'SUPER_ADMIN';
+    }
+
+    function isAuthLinkManager(link) {
+      return link.status == 'ACTIVE' && link.role == 'DIRECT_MANAGER';
+    }
+
+    function isActiveUser() {
+      return hasAuthLink() && authLink().status == 'ACTIVE';
+    }
+
+    function isAdmin() {
+      return hasAuthLink() && isAuthLinkAdmin(authLink());
+    }
+
+    function isManager() {
+      return hasAuthLink() && isAuthLinkManager(authLink());
+    }
+
+    function isBootstrapAdminLinkWrite(uid) {
+      return isSignedIn()
+        && request.auth.uid == uid
+        && incoming().role == 'SUPER_ADMIN'
+        && incoming().status == 'ACTIVE'
+        && isSystemBootstrapped()
+        && get(/databases/$(database)/documents/fm_public/status).data.adminUid == request.auth.uid
+        && !exists(/databases/$(database)/documents/fm_auth_links/$(uid));
+    }
+
+    function isBoundedStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptStr(data, key, maxLen) {
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptNum(data, key) {
+      return !(key in data) || data[key] == null || data[key] is number;
+    }
+
+    function isOptBool(data, key) {
+      return !(key in data) || data[key] == null || data[key] is bool;
+    }
+
+    function isOptBoundedList(data, key, maxLen) {
+      return !(key in data) || (
+        data[key] is list &&
+        data[key].size() <= maxLen &&
+        (data[key].size() == 0 || data[key][0] is string)
+      );
+    }
+
+    function isValidWorkerCategory(code) {
+      return code in ['DRIVER', 'ADMIN_REP', 'PROCUREMENT', 'FIELD_LABOR', 'WHITE_COLLAR'];
+    }
+
+    function isValidUserStatus(st) {
+      return st in ['PENDING_OTP', 'PENDING_APPROVAL', 'ACTIVE', 'SUSPENDED', 'ARCHIVED'];
+    }
+
+    function isValidMissionStatus(st) {
+      return st in ['DRAFT', 'PENDING_APPROVAL', 'APPROVED', 'EN_ROUTE', 'ARRIVED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED', 'REJECTED'];
+    }
+
+    // --- Validation Blueprints ---
+    function isValidPublicStatus(data) {
+      return data.keys().hasAll(['initialized', 'updatedAt'])
+        && data.keys().hasOnly(['initialized', 'registrationEnabled', 'adminUid', 'updatedAt'])
+        && data.initialized == true
+        && isOptBool(data, 'registrationEnabled')
+        && isOptStr(data, 'adminUid', 128)
+        && isBoundedStr(data.updatedAt, 10, 40);
+    }
+
+    function isHexColor(val) {
+      return val is string && val.size() == 7 && val.matches('^#[0-9a-fA-F]{6}$');
+    }
+
+    function isValidAppBranding(data) {
+      return data.keys().hasAll([
+          'appNameEn', 'appNameAr', 'sloganEn', 'sloganAr',
+          'primaryColor', 'primaryHoverColor', 'accentSoftColor',
+          'canvasColor', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'appNameEn', 'appNameAr', 'sloganEn', 'sloganAr', 'logoDataUrl',
+          'primaryColor', 'primaryHoverColor', 'accentSoftColor',
+          'canvasColor', 'updatedAt'
+        ])
+        && isBoundedStr(data.appNameEn, 1, 60)
+        && isBoundedStr(data.appNameAr, 1, 60)
+        && isBoundedStr(data.sloganEn, 0, 120)
+        && isBoundedStr(data.sloganAr, 0, 120)
+        && isOptStr(data, 'logoDataUrl', 90000)
+        && isHexColor(data.primaryColor)
+        && isHexColor(data.primaryHoverColor)
+        && isHexColor(data.accentSoftColor)
+        && isHexColor(data.canvasColor)
+        && isBoundedStr(data.updatedAt, 10, 40);
+    }
+
+    function isValidUsernameMap(data, key) {
+      return data.keys().hasAll(['username', 'userId', 'authEmail', 'updatedAt'])
+        && data.keys().hasOnly(['username', 'userId', 'authEmail', 'updatedAt'])
+        && data.username == key
+        && isValidUsernameKey(data.username)
+        && isValidId(data.userId)
+        && isBoundedStr(data.authEmail, 6, 160)
+        && isBoundedStr(data.updatedAt, 10, 40);
+    }
+
+    function isValidPasswordReset(data, reqId) {
+      return data.keys().hasAll(['id', 'username', 'note', 'status', 'requestedAt'])
+        && data.keys().hasOnly(['id', 'username', 'note', 'status', 'requestedAt', 'resolvedAt'])
+        && data.id == reqId
+        && isValidId(data.id)
+        && isValidUsernameKey(data.username)
+        && isBoundedStr(data.note, 0, 300)
+        && data.status in ['OPEN', 'RESOLVED']
+        && isBoundedStr(data.requestedAt, 10, 40)
+        && isOptStr(data, 'resolvedAt', 40);
+    }
+
+    function isValidAuthLink(data, uid) {
+      return data.keys().hasAll(['uid', 'userId', 'email', 'role', 'status', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'userId', 'email', 'role', 'status', 'updatedAt'])
+        && data.uid == uid
+        && isValidId(data.uid)
+        && isValidId(data.userId)
+        && isBoundedStr(data.email, 3, 200)
+        && isBoundedStr(data.role, 2, 64)
+        && isValidUserStatus(data.status)
+        && isBoundedStr(data.updatedAt, 10, 40);
+    }
+
+    function isValidMeta(data) {
+      return data.keys().hasAll(['seeded', 'nextAuditId', 'nextMissionSeq', 'updatedAt'])
+        && data.keys().hasOnly(['seeded', 'nextAuditId', 'nextMissionSeq', 'updatedAt'])
+        && data.seeded is bool
+        && data.nextAuditId is int
+        && data.nextMissionSeq is int
+        && isBoundedStr(data.updatedAt, 10, 40);
+    }
+
+    function isValidCategory(data) {
+      return data.keys().hasAll([
+          'id', 'code', 'nameAr', 'nameEn', 'movingPingIntervalSec',
+          'stationaryPingIntervalSec', 'requireGeofenceCheckin', 'requirePhotoProof',
+          'requireWeatherSnapshot', 'defaultGeofenceM', 'colorHex', 'descriptionAr', 'descriptionEn'
+        ])
+        && data.keys().hasOnly([
+          'id', 'code', 'nameAr', 'nameEn', 'movingPingIntervalSec',
+          'stationaryPingIntervalSec', 'requireGeofenceCheckin', 'requirePhotoProof',
+          'requireWeatherSnapshot', 'defaultGeofenceM', 'colorHex', 'descriptionAr', 'descriptionEn'
+        ])
+        && data.id is int
+        && isValidWorkerCategory(data.code)
+        && isBoundedStr(data.nameAr, 1, 160)
+        && isBoundedStr(data.nameEn, 1, 160)
+        && data.movingPingIntervalSec is int && data.movingPingIntervalSec >= 5 && data.movingPingIntervalSec <= 600
+        && data.stationaryPingIntervalSec is int && data.stationaryPingIntervalSec >= 15 && data.stationaryPingIntervalSec <= 1800
+        && data.requireGeofenceCheckin is bool
+        && data.requirePhotoProof is bool
+        && data.requireWeatherSnapshot is bool
+        && data.defaultGeofenceM is int && data.defaultGeofenceM >= 25 && data.defaultGeofenceM <= 5000
+        && data.colorHex is string && data.colorHex.size() <= 16 && data.colorHex.matches('^#[0-9a-fA-F]{6}$')
+        && isBoundedStr(data.descriptionAr, 0, 400)
+        && isBoundedStr(data.descriptionEn, 0, 400);
+    }
+
+    function isValidPermission(data) {
+      return data.keys().hasAll(['id', 'code', 'domain', 'nameAr', 'nameEn', 'descriptionAr', 'descriptionEn'])
+        && data.keys().hasOnly(['id', 'code', 'domain', 'nameAr', 'nameEn', 'descriptionAr', 'descriptionEn'])
+        && isValidId(data.id)
+        && isBoundedStr(data.code, 2, 80) && data.code.matches('^[A-Z0-9_]+$')
+        && isBoundedStr(data.domain, 1, 64)
+        && isBoundedStr(data.nameAr, 1, 160)
+        && isBoundedStr(data.nameEn, 1, 160)
+        && isBoundedStr(data.descriptionAr, 0, 400)
+        && isBoundedStr(data.descriptionEn, 0, 400);
+    }
+
+    function isValidRole(data) {
+      return data.keys().hasAll(['id', 'code', 'nameAr', 'nameEn', 'hierarchyLevel', 'permissions'])
+        && data.keys().hasOnly(['id', 'code', 'nameAr', 'nameEn', 'hierarchyLevel', 'isSystem', 'permissions'])
+        && isValidId(data.id)
+        && isBoundedStr(data.code, 2, 64) && data.code.matches('^[A-Z0-9_]+$')
+        && isBoundedStr(data.nameAr, 1, 160)
+        && isBoundedStr(data.nameEn, 1, 160)
+        && data.hierarchyLevel is int && data.hierarchyLevel >= 1 && data.hierarchyLevel <= 100
+        && isOptBool(data, 'isSystem')
+        && data.permissions is list && data.permissions.size() <= 60
+        && (data.permissions.size() == 0 || data.permissions[0] is map);
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll([
+          'id', 'username', 'employeeCode', 'fullNameAr', 'fullNameEn',
+          'mobileNumber', 'email', 'role', 'workerCategory', 'departmentCode',
+          'departmentNameAr', 'departmentNameEn', 'preferredLocale', 'status',
+          'biometricEnrolled', 'strongBoxBacked', 'lastSeenAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'authUid', 'username', 'employeeCode', 'fullNameAr', 'fullNameEn',
+          'mobileNumber', 'email', 'role', 'workerCategory', 'departmentCode',
+          'departmentNameAr', 'departmentNameEn', 'jobTitleId', 'jobTitleCode',
+          'jobTitleNameAr', 'jobTitleNameEn', 'managerId', 'preferredLocale',
+          'status', 'biometricEnrolled', 'strongBoxBacked', 'deviceId', 'deviceModel',
+          'deviceRevokedAt', 'lastSeenAt', 'customPermissions', 'hasPassword', 'passwordResetRequestedAt'
+        ])
+        && isValidId(data.id)
+        && isOptStr(data, 'authUid', 128)
+        && isValidUsernameKey(data.username)
+        && isBoundedStr(data.employeeCode, 2, 32)
+        && isBoundedStr(data.fullNameAr, 1, 160)
+        && isBoundedStr(data.fullNameEn, 1, 160)
+        && isBoundedStr(data.mobileNumber, 8, 20) && data.mobileNumber.matches('^\\+[1-9][0-9]{7,14}$')
+        && isBoundedStr(data.email, 3, 200)
+        && isBoundedStr(data.role, 2, 64)
+        && isValidWorkerCategory(data.workerCategory)
+        && isBoundedStr(data.departmentCode, 0, 64)
+        && isBoundedStr(data.departmentNameAr, 0, 120)
+        && isBoundedStr(data.departmentNameEn, 0, 120)
+        && isOptStr(data, 'jobTitleId', 128)
+        && isOptStr(data, 'jobTitleCode', 64)
+        && isOptStr(data, 'jobTitleNameAr', 120)
+        && isOptStr(data, 'jobTitleNameEn', 120)
+        && isOptStr(data, 'managerId', 128)
+        && data.preferredLocale in ['ar', 'en']
+        && isValidUserStatus(data.status)
+        && data.biometricEnrolled is bool
+        && data.strongBoxBacked is bool
+        && isOptStr(data, 'deviceId', 128)
+        && isOptStr(data, 'deviceModel', 120)
+        && isOptStr(data, 'deviceRevokedAt', 40)
+        && isBoundedStr(data.lastSeenAt, 10, 40)
+        && isOptBoundedList(data, 'customPermissions', 60)
+        && isOptBool(data, 'hasPassword')
+        && isOptStr(data, 'passwordResetRequestedAt', 40);
+    }
+
+    function isValidMission(data) {
+      return data.keys().hasAll([
+          'id', 'referenceCode', 'titleAr', 'titleEn', 'descriptionAr', 'descriptionEn',
+          'employeeId', 'managerId', 'createdBy', 'destinationLat', 'destinationLng',
+          'destinationAddressAr', 'destinationAddressEn', 'geofenceRadiusM', 'priority',
+          'status', 'scheduledStartAt', 'scheduledEndAt', 'history'
+        ])
+        && data.keys().hasOnly([
+          'id', 'referenceCode', 'titleAr', 'titleEn', 'descriptionAr', 'descriptionEn',
+          'employeeId', 'managerId', 'createdBy', 'destinationLat', 'destinationLng',
+          'destinationAddressAr', 'destinationAddressEn', 'geofenceRadiusM', 'priority',
+          'status', 'scheduledStartAt', 'scheduledEndAt', 'startedAt', 'completedAt', 'history'
+        ])
+        && isValidId(data.id)
+        && isBoundedStr(data.referenceCode, 3, 40)
+        && isBoundedStr(data.titleAr, 1, 200)
+        && isBoundedStr(data.titleEn, 1, 200)
+        && isBoundedStr(data.descriptionAr, 0, 1000)
+        && isBoundedStr(data.descriptionEn, 0, 1000)
+        && isValidId(data.employeeId)
+        && isValidId(data.managerId)
+        && isValidId(data.createdBy)
+        && data.destinationLat is number && data.destinationLat >= 21.0 && data.destinationLat <= 32.5
+        && data.destinationLng is number && data.destinationLng >= 24.0 && data.destinationLng <= 37.5
+        && isBoundedStr(data.destinationAddressAr, 0, 300)
+        && isBoundedStr(data.destinationAddressEn, 0, 300)
+        && data.geofenceRadiusM is int && data.geofenceRadiusM >= 25 && data.geofenceRadiusM <= 5000
+        && data.priority in ['LOW', 'NORMAL', 'HIGH', 'URGENT']
+        && isValidMissionStatus(data.status)
+        && isBoundedStr(data.scheduledStartAt, 10, 40)
+        && isBoundedStr(data.scheduledEndAt, 10, 40)
+        && isOptStr(data, 'startedAt', 40)
+        && isOptStr(data, 'completedAt', 40)
+        && data.history is list && data.history.size() <= 50
+        && (data.history.size() == 0 || data.history[0] is map);
+    }
+
+    function isValidBranch(data, branchId) {
+      return data.keys().hasAll([
+          'id', 'code', 'nameAr', 'nameEn', 'addressAr', 'addressEn',
+          'lat', 'lng', 'geofenceRadiusM', 'isActive'
+        ])
+        && data.keys().hasOnly([
+          'id', 'code', 'nameAr', 'nameEn', 'siteType', 'cityAr', 'cityEn',
+          'addressAr', 'addressEn', 'lat', 'lng', 'geofenceRadiusM', 'isActive'
+        ])
+        && data.id == branchId
+        && isValidId(data.id)
+        && isBoundedStr(data.code, 2, 32)
+        && isBoundedStr(data.nameAr, 1, 160)
+        && isBoundedStr(data.nameEn, 1, 160)
+        && (!('siteType' in data) || data.siteType == null || data.siteType in ['HQ', 'BRANCH', 'SITE', 'WAREHOUSE', 'PROJECT'])
+        && isOptStr(data, 'cityAr', 100)
+        && isOptStr(data, 'cityEn', 100)
+        && isBoundedStr(data.addressAr, 0, 300)
+        && isBoundedStr(data.addressEn, 0, 300)
+        && data.lat is number && data.lat >= 21.7 && data.lat <= 31.8
+        && data.lng is number && data.lng >= 24.7 && data.lng <= 37.0
+        && data.geofenceRadiusM is int && data.geofenceRadiusM >= 25 && data.geofenceRadiusM <= 5000
+        && data.isActive is bool;
+    }
+
+    function isValidDepartment(data, deptId) {
+      return data.keys().hasAll(['id', 'code', 'nameAr', 'nameEn', 'isActive'])
+        && data.keys().hasOnly(['id', 'code', 'nameAr', 'nameEn', 'managerId', 'isActive'])
+        && data.id == deptId
+        && isValidId(data.id)
+        && isBoundedStr(data.code, 2, 64) && data.code.matches('^[A-Z0-9_\\-]+$')
+        && isBoundedStr(data.nameAr, 1, 120)
+        && isBoundedStr(data.nameEn, 1, 120)
+        && isOptStr(data, 'managerId', 128)
+        && data.isActive is bool;
+    }
+
+    function isValidJobTitle(data, titleId) {
+      return data.keys().hasAll(['id', 'code', 'nameAr', 'nameEn', 'isActive'])
+        && data.keys().hasOnly(['id', 'code', 'nameAr', 'nameEn', 'departmentCode', 'isActive'])
+        && data.id == titleId
+        && isValidId(data.id)
+        && isBoundedStr(data.code, 2, 64) && data.code.matches('^[A-Z0-9_\\-]+$')
+        && isBoundedStr(data.nameAr, 1, 120)
+        && isBoundedStr(data.nameEn, 1, 120)
+        && isOptStr(data, 'departmentCode', 64)
+        && data.isActive is bool;
+    }
+
+    function isValidShiftSchedule(data, shiftId) {
+      return data.keys().hasAll([
+          'id', 'code', 'nameAr', 'nameEn', 'targetType',
+          'startTime', 'endTime', 'gracePeriodMin', 'workingDays',
+          'isOvernight', 'isActive'
+        ])
+        && data.keys().hasOnly([
+          'id', 'code', 'nameAr', 'nameEn', 'targetType', 'departmentCode',
+          'employeeId', 'startTime', 'endTime', 'gracePeriodMin',
+          'workingDays', 'isOvernight', 'isActive', 'notes'
+        ])
+        && data.id == shiftId
+        && isValidId(data.id)
+        && isBoundedStr(data.code, 2, 64) && data.code.matches('^[A-Z0-9_\\-]+$')
+        && isBoundedStr(data.nameAr, 1, 120)
+        && isBoundedStr(data.nameEn, 1, 120)
+        && data.targetType in ['DEPARTMENT', 'EMPLOYEE']
+        && isOptStr(data, 'departmentCode', 64)
+        && isOptStr(data, 'employeeId', 128)
+        && (
+          (data.targetType == 'DEPARTMENT' && data.departmentCode is string && data.departmentCode.size() >= 2) ||
+          (data.targetType == 'EMPLOYEE' && data.employeeId is string && data.employeeId.size() >= 1)
+        )
+        && data.startTime is string && data.startTime.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')
+        && data.endTime is string && data.endTime.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')
+        && data.gracePeriodMin is int && data.gracePeriodMin >= 0 && data.gracePeriodMin <= 180
+        && data.workingDays is list && data.workingDays.size() >= 1 && data.workingDays.size() <= 7
+        && data.workingDays[0] is string
+        && data.isOvernight is bool
+        && data.isActive is bool
+        && isOptStr(data, 'notes', 300);
+    }
+
+    function isValidAttendance(data) {
+      return data.keys().hasAll([
+          'id', 'idempotencyKey', 'userId', 'workerCategory', 'eventType',
+          'lat', 'lng', 'accuracyM', 'addressLabelAr', 'addressLabelEn',
+          'weather', 'capturedAtClient', 'recordedAtServer', 'timezone',
+          'isMockLocation', 'syncState', 'notes'
+        ])
+        && data.keys().hasOnly([
+          'id', 'idempotencyKey', 'userId', 'managerId', 'workerCategory', 'missionId',
+          'eventType', 'lat', 'lng', 'accuracyM', 'addressLabelAr', 'addressLabelEn',
+          'distanceFromTargetM', 'withinGeofence', 'weather', 'capturedAtClient',
+          'recordedAtServer', 'timezone', 'isMockLocation', 'syncState',
+          'photoProofName', 'notes', 'shiftDurationMinutes'
+        ])
+        && isValidId(data.id)
+        && isBoundedStr(data.idempotencyKey, 8, 128)
+        && isValidId(data.userId)
+        && isOptStr(data, 'managerId', 128)
+        && isValidWorkerCategory(data.workerCategory)
+        && isOptStr(data, 'missionId', 128)
+        && data.eventType in ['CHECK_IN', 'CHECK_OUT']
+        && data.lat is number && data.lat >= 21.7 && data.lat <= 31.8
+        && data.lng is number && data.lng >= 24.7 && data.lng <= 37.0
+        && data.accuracyM is number && data.accuracyM >= 0 && data.accuracyM <= 10000
+        && isBoundedStr(data.addressLabelAr, 0, 300)
+        && isBoundedStr(data.addressLabelEn, 0, 300)
+        && isOptNum(data, 'distanceFromTargetM')
+        && isOptBool(data, 'withinGeofence')
+        && data.weather is map
+        && isBoundedStr(data.capturedAtClient, 10, 40)
+        && isBoundedStr(data.recordedAtServer, 10, 40)
+        && isBoundedStr(data.timezone, 2, 64)
+        && data.isMockLocation is bool
+        && data.syncState in ['SYNCED', 'OFFLINE_QUEUED', 'FLAGGED']
+        && isOptStr(data, 'photoProofName', 200)
+        && isBoundedStr(data.notes, 0, 600)
+        && isOptNum(data, 'shiftDurationMinutes');
+    }
+
+    function isValidLivePosition(data) {
+      return data.keys().hasAll([
+          'employeeId', 'workerCategory', 'lat', 'lng', 'speedMps', 'bearingDeg',
+          'batteryPct', 'accuracyM', 'status', 'lastWeatherTempC',
+          'lastWeatherConditionAr', 'lastWeatherConditionEn',
+          'isSevereWeather', 'isMockLocation', 'withinGeofence', 'recordedAt'
+        ])
+        && data.keys().hasOnly([
+          'employeeId', 'managerId', 'workerCategory', 'missionId', 'lat', 'lng',
+          'speedMps', 'bearingDeg', 'batteryPct', 'accuracyM', 'status',
+          'lastWeatherTempC', 'lastWeatherConditionAr', 'lastWeatherConditionEn',
+          'isSevereWeather', 'isMockLocation', 'withinGeofence',
+          'distanceFromTargetM', 'recordedAt'
+        ])
+        && isValidId(data.employeeId)
+        && isOptStr(data, 'managerId', 128)
+        && isValidWorkerCategory(data.workerCategory)
+        && isOptStr(data, 'missionId', 128)
+        && data.lat is number && data.lat >= 21.0 && data.lat <= 32.5
+        && data.lng is number && data.lng >= 24.0 && data.lng <= 37.5
+        && data.speedMps is number
+        && data.bearingDeg is number
+        && data.batteryPct is number
+        && data.accuracyM is number
+        && isBoundedStr(data.status, 1, 40)
+        && data.lastWeatherTempC is number
+        && isBoundedStr(data.lastWeatherConditionAr, 0, 120)
+        && isBoundedStr(data.lastWeatherConditionEn, 0, 120)
+        && data.isSevereWeather is bool
+        && data.isMockLocation is bool
+        && data.withinGeofence is bool
+        && isOptNum(data, 'distanceFromTargetM')
+        && isBoundedStr(data.recordedAt, 10, 40);
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['id', 'recipientId', 'eventType', 'titleAr', 'titleEn', 'bodyAr', 'bodyEn', 'createdAt'])
+        && data.keys().hasOnly(['id', 'recipientId', 'eventType', 'titleAr', 'titleEn', 'bodyAr', 'bodyEn', 'readAt', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.recipientId)
+        && isBoundedStr(data.eventType, 1, 80)
+        && isBoundedStr(data.titleAr, 0, 200)
+        && isBoundedStr(data.titleEn, 0, 200)
+        && isBoundedStr(data.bodyAr, 0, 600)
+        && isBoundedStr(data.bodyEn, 0, 600)
+        && isOptStr(data, 'readAt', 40)
+        && isBoundedStr(data.createdAt, 10, 40);
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['id', 'actorAuthUid', 'actorName', 'action', 'entityType', 'entityId', 'ipAddress', 'summaryAr', 'summaryEn', 'createdAt'])
+        && data.keys().hasOnly(['id', 'actorId', 'actorAuthUid', 'actorName', 'action', 'entityType', 'entityId', 'ipAddress', 'summaryAr', 'summaryEn', 'createdAt'])
+        && data.id is int
+        && isOptStr(data, 'actorId', 128)
+        && data.actorAuthUid == request.auth.uid
+        && isBoundedStr(data.actorName, 1, 160)
+        && isBoundedStr(data.action, 1, 80)
+        && isBoundedStr(data.entityType, 1, 80)
+        && isBoundedStr(data.entityId, 1, 128)
+        && isBoundedStr(data.ipAddress, 1, 64)
+        && isBoundedStr(data.summaryAr, 0, 500)
+        && isBoundedStr(data.summaryEn, 0, 500)
+        && isBoundedStr(data.createdAt, 10, 40);
+    }
+
+    // --- Collection Rules ---
+
+    // Public initialization & self-registration status + app branding/theme (no PII; list denied)
+    match /fm_public/{docId} {
+      allow get: if docId == 'status' || docId == 'branding';
+      allow list: if false;
+      allow create: if (
+        docId == 'status'
+        && isSignedIn()
+        && isValidPublicStatus(incoming())
+        && incoming().adminUid == request.auth.uid
+        && !isSystemBootstrapped()
+      ) || (
+        docId == 'branding'
+        && isAdmin()
+        && isValidAppBranding(incoming())
+      );
+      allow update: if (
+        docId == 'status'
+        && isAdmin()
+        && isValidPublicStatus(incoming())
+        && incoming().initialized == existing().initialized
+        && incoming().diff(existing()).affectedKeys().hasOnly(['registrationEnabled', 'updatedAt'])
+      ) || (
+        docId == 'branding'
+        && isAdmin()
+        && isValidAppBranding(incoming())
+      );
+      allow delete: if false;
+    }
+
+    // Username -> internal Firebase Auth email handle (single-doc get only; list restricted to admin)
+    match /fm_usernames/{usernameKey} {
+      allow get: if isValidUsernameKey(usernameKey);
+      allow list: if isAdmin();
+      allow create: if isSignedIn() && isValidUsernameKey(usernameKey) && isValidUsernameMap(incoming(), usernameKey) && (
+        isAdmin() ||
+        (
+          isSelfRegistrationEnabled() &&
+          exists(/databases/$(database)/documents/fm_users/$(incoming().userId)) &&
+          get(/databases/$(database)/documents/fm_users/$(incoming().userId)).data.authUid == request.auth.uid &&
+          get(/databases/$(database)/documents/fm_users/$(incoming().userId)).data.role == 'EMPLOYEE' &&
+          get(/databases/$(database)/documents/fm_users/$(incoming().userId)).data.status == 'PENDING_APPROVAL'
+        )
+      );
+      allow update, delete: if isAdmin() && isValidUsernameKey(usernameKey);
+    }
+
+    // Password reset requests (admin-reviewed; validated against existing username)
+    match /fm_password_resets/{reqId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(reqId)
+        && isValidPasswordReset(incoming(), reqId)
+        && incoming().status == 'OPEN'
+        && exists(/databases/$(database)/documents/fm_usernames/$(incoming().username));
+      allow update, delete: if isAdmin() && isValidId(reqId);
+    }
+
+    // Auth links: single trusted lookup for RBAC
+    match /fm_auth_links/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isSignedIn() && isValidId(uid) && isValidAuthLink(incoming(), uid) && (
+        isBootstrapAdminLinkWrite(uid) ||
+        isAdmin() ||
+        (isSelfRegistrationEnabled() && request.auth.uid == uid && incoming().role == 'EMPLOYEE' && incoming().status == 'PENDING_APPROVAL')
+      );
+      allow update: if isSignedIn() && isValidId(uid) && isValidAuthLink(incoming(), uid) && (
+        isAdmin() ||
+        (
+          isManager() &&
+          get(/databases/$(database)/documents/fm_users/$(existing().userId)).data.managerId == myUserId() &&
+          incoming().role == existing().role &&
+          incoming().userId == existing().userId &&
+          incoming().email == existing().email &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+          incoming().status in ['ACTIVE', 'SUSPENDED']
+        )
+      );
+      allow delete: if isAdmin() && isValidId(uid);
+    }
+
+    // Meta counters & seeding flag
+    match /fm_meta/{docId} {
+      allow get: if isSignedIn() && isValidId(docId);
+      allow list: if isAdmin();
+      allow create: if isSignedIn() && isValidId(docId) && isValidMeta(incoming()) && isAdmin();
+      allow update: if isActiveUser() && isValidId(docId) && isValidMeta(incoming()) && (
+        isAdmin() ||
+        (incoming().seeded == existing().seeded && incoming().diff(existing()).affectedKeys().hasOnly(['nextAuditId', 'nextMissionSeq', 'updatedAt']))
+      );
+      allow delete: if false;
+    }
+
+    // Worker category policies (readable by active workspace members, editable by SUPER_ADMIN)
+    match /fm_categories/{categoryCode} {
+      allow get: if isActiveUser() && isValidId(categoryCode);
+      allow list: if isActiveUser();
+      allow create, update: if isAdmin() && isValidId(categoryCode) && isValidCategory(incoming());
+      allow delete: if false;
+    }
+
+    // RBAC permissions catalog
+    match /fm_permissions/{permId} {
+      allow get: if isActiveUser() && isValidId(permId);
+      allow list: if isActiveUser();
+      allow create, update: if isAdmin() && isValidId(permId) && isValidPermission(incoming());
+      allow delete: if isAdmin() && isValidId(permId);
+    }
+
+    // RBAC roles & permission bindings
+    match /fm_roles/{roleId} {
+      allow get: if isActiveUser() && isValidId(roleId);
+      allow list: if isActiveUser();
+      allow create, update: if isAdmin() && isValidId(roleId) && isValidRole(incoming());
+      allow delete: if isAdmin() && isValidId(roleId) && existing().code != 'SUPER_ADMIN';
+    }
+
+    // Users (PII isolated to owner, assigned direct manager, or super admin)
+    match /fm_users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (
+        isAdmin() ||
+        existing().authUid == request.auth.uid ||
+        (isManager() && (existing().id == myUserId() || existing().managerId == myUserId()))
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        resource.data.authUid == request.auth.uid ||
+        (isManager() && (resource.data.id == myUserId() || resource.data.managerId == myUserId()))
+      );
+      allow create: if isSignedIn() && isValidId(userId) && isValidUser(incoming()) && (
+        isAdmin() ||
+        (
+          isSelfRegistrationEnabled() &&
+          incoming().authUid == request.auth.uid &&
+          incoming().role == 'EMPLOYEE' &&
+          incoming().status == 'PENDING_APPROVAL'
+        )
+      );
+      allow update: if isSignedIn() && isValidId(userId) && isValidUser(incoming()) && (
+        isAdmin() ||
+        // Self-update: locale and lastSeenAt only (no role/status escalation)
+        (
+          existing().authUid == request.auth.uid &&
+          incoming().authUid == request.auth.uid &&
+          incoming().role == existing().role &&
+          incoming().status == existing().status &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['preferredLocale', 'lastSeenAt'])
+        ) ||
+        // Direct manager approving/rejecting or revoking device for direct report
+        (
+          isManager() &&
+          existing().managerId == myUserId() &&
+          incoming().role == existing().role &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'workerCategory', 'deviceRevokedAt', 'biometricEnrolled', 'strongBoxBacked', 'lastSeenAt'])
+        )
+      );
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // Field missions
+    match /fm_missions/{missionId} {
+      allow get: if isSignedIn() && isValidId(missionId) && (
+        isAdmin() ||
+        (isActiveUser() && (existing().employeeId == myUserId() || (isManager() && existing().managerId == myUserId())))
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        (isActiveUser() && (resource.data.employeeId == myUserId() || (isManager() && resource.data.managerId == myUserId())))
+      );
+      allow create: if isSignedIn() && isValidId(missionId) && isValidMission(incoming()) && (
+        isAdmin() ||
+        (isActiveUser() && (
+          (isManager() && incoming().managerId == myUserId()) ||
+          (incoming().employeeId == myUserId() && incoming().status == 'PENDING_APPROVAL')
+        ))
+      );
+      allow update: if isSignedIn() && isValidId(missionId) && isValidMission(incoming()) && (
+        isAdmin() ||
+        (
+          isActiveUser() &&
+          !(existing().status in ['COMPLETED', 'CANCELLED', 'REJECTED']) &&
+          incoming().employeeId == existing().employeeId &&
+          incoming().managerId == existing().managerId &&
+          incoming().createdBy == existing().createdBy &&
+          (
+            (isManager() && existing().managerId == myUserId()) ||
+            (existing().employeeId == myUserId() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'startedAt', 'completedAt', 'history']) && incoming().status in ['EN_ROUTE', 'ARRIVED', 'IN_PROGRESS', 'COMPLETED'])
+          )
+        )
+      );
+      allow delete: if isAdmin() && isValidId(missionId);
+    }
+
+    // Registered branches (readable by all active workspace members, managed by SUPER_ADMIN)
+    match /fm_branches/{branchId} {
+      allow get: if isActiveUser() && isValidId(branchId);
+      allow list: if isActiveUser();
+      allow create, update: if isAdmin() && isValidId(branchId) && isValidBranch(incoming(), branchId);
+      allow delete: if isAdmin() && isValidId(branchId);
+    }
+
+    // Organization departments (readable by all active workspace members, managed by SUPER_ADMIN)
+    match /fm_departments/{deptId} {
+      allow get: if isActiveUser() && isValidId(deptId);
+      allow list: if isActiveUser();
+      allow create, update: if isAdmin() && isValidId(deptId) && isValidDepartment(incoming(), deptId);
+      allow delete: if isAdmin() && isValidId(deptId);
+    }
+
+    // Organization job titles (readable by all active workspace members, managed by SUPER_ADMIN)
+    match /fm_job_titles/{titleId} {
+      allow get: if isActiveUser() && isValidId(titleId);
+      allow list: if isActiveUser();
+      allow create, update: if isAdmin() && isValidId(titleId) && isValidJobTitle(incoming(), titleId);
+      allow delete: if isAdmin() && isValidId(titleId);
+    }
+
+    // Shift schedules per department or per employee (readable by active workspace members, managed by SUPER_ADMIN)
+    match /fm_shift_schedules/{shiftId} {
+      allow get: if isActiveUser() && isValidId(shiftId);
+      allow list: if isActiveUser();
+      allow create, update: if isAdmin() && isValidId(shiftId) && isValidShiftSchedule(incoming(), shiftId);
+      allow delete: if isAdmin() && isValidId(shiftId);
+    }
+
+    // Attendance records inside Egypt
+    match /fm_attendance/{attendanceId} {
+      allow get: if isSignedIn() && isValidId(attendanceId) && (
+        isAdmin() ||
+        (isActiveUser() && (existing().userId == myUserId() || (isManager() && existing().managerId == myUserId())))
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        (isActiveUser() && (resource.data.userId == myUserId() || (isManager() && resource.data.managerId == myUserId())))
+      );
+      allow create: if isSignedIn() && isValidId(attendanceId) && isValidAttendance(incoming()) && (
+        isAdmin() ||
+        (isActiveUser() && (incoming().userId == myUserId() || (isManager() && incoming().managerId == myUserId())))
+      );
+      allow update, delete: if isAdmin() && isValidId(attendanceId);
+    }
+
+    // Live employee positions
+    match /fm_live_positions/{employeeId} {
+      allow get: if isSignedIn() && isValidId(employeeId) && (
+        isAdmin() ||
+        (isActiveUser() && (existing().employeeId == myUserId() || (isManager() && existing().managerId == myUserId())))
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        (isActiveUser() && (resource.data.employeeId == myUserId() || (isManager() && resource.data.managerId == myUserId())))
+      );
+      allow create, update: if isSignedIn() && isValidId(employeeId) && isValidLivePosition(incoming()) && (
+        isAdmin() ||
+        (isActiveUser() && (incoming().employeeId == myUserId() || (isManager() && incoming().managerId == myUserId())))
+      );
+      allow delete: if isAdmin() && isValidId(employeeId);
+    }
+
+    // Bilingual notifications inbox
+    match /fm_notifications/{notifId} {
+      allow get: if isSignedIn() && isValidId(notifId) && (
+        isAdmin() ||
+        (isActiveUser() && (existing().recipientId == myUserId() || isManager()))
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        (isActiveUser() && (resource.data.recipientId == myUserId() || isManager()))
+      );
+      allow create: if isSignedIn() && isValidId(notifId) && isValidNotification(incoming());
+      allow update: if isSignedIn() && isValidId(notifId) && isValidNotification(incoming()) && (
+        isAdmin() ||
+        (isActiveUser() && (existing().recipientId == myUserId() || isManager()) && incoming().diff(existing()).affectedKeys().hasOnly(['readAt']))
+      );
+      allow delete: if isAdmin() && isValidId(notifId);
+    }
+
+    // Immutable append-only audit logs
+    match /fm_audit_logs/{logId} {
+      allow get: if isAdmin() && isValidId(logId);
+      allow list: if isAdmin();
+      allow create: if isSignedIn() && isValidId(logId) && isValidAuditLog(incoming());
+      allow update, delete: if false;
+    }
+  }
+}
