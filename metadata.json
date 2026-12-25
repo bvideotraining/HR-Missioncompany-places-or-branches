@@ -1,6 +1,6 @@
 {
   "name": "FieldMission",
   "description": "Bilingual (AR/EN) field mission tracking, off-site weather-verified attendance, RBAC management, and architecture workspace.",
-  "requestFramePermissions": ["geolocation"],
+  "requestFramePermissions": ["geolocation", "camera"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

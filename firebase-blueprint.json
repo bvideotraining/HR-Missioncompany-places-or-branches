@@ -296,10 +296,36 @@
         "isMockLocation": { "type": "boolean" },
         "syncState": { "type": "string", "enum": ["SYNCED", "OFFLINE_QUEUED", "FLAGGED"] },
         "photoProofName": { "type": "string", "maxLength": 200 },
+        "photoProofId": { "type": "string", "maxLength": 128 },
+        "verificationSource": { "type": "string", "enum": ["SERVER_VERIFIED", "CLIENT_FALLBACK"] },
+        "clockSkewSec": { "type": "number" },
+        "anomalyFlags": { "type": "array", "description": "Bounded <= 8 anomaly flag codes." },
+        "shiftId": { "type": "string", "maxLength": 128 },
+        "shiftCode": { "type": "string", "maxLength": 64 },
+        "shiftStatus": { "type": "string", "enum": ["ON_TIME", "LATE", "EARLY_LEAVE", "OVERTIME", "OFF_DAY", "UNSCHEDULED"] },
+        "lateMinutes": { "type": "integer" },
+        "earlyLeaveMinutes": { "type": "integer" },
+        "overtimeMinutes": { "type": "integer" },
         "notes": { "type": "string", "maxLength": 600 },
         "shiftDurationMinutes": { "type": "integer" }
       },
       "required": ["id", "idempotencyKey", "userId", "workerCategory", "eventType", "lat", "lng", "accuracyM", "addressLabelAr", "addressLabelEn", "weather", "capturedAtClient", "recordedAtServer", "timezone", "isMockLocation", "syncState", "notes"]
+    },
+    "AttendancePhoto": {
+      "title": "Attendance Proof Photo",
+      "description": "Isolated compressed JPEG proof photo linked to an attendance record, fetched lazily on demand to minimize Firestore read units.",
+      "type": "object",
+      "properties": {
+        "attendanceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "managerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "mimeType": { "type": "string", "enum": ["image/jpeg", "image/webp"] },
+        "dataUrl": { "type": "string", "minLength": 32, "maxLength": 90000 },
+        "byteSize": { "type": "integer" },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["attendanceId", "userId", "managerId", "fileName", "mimeType", "dataUrl", "byteSize", "createdAt"]
     },
     "LivePosition": {
       "title": "Live Employee Position",
@@ -328,6 +354,19 @@
       },
       "required": ["employeeId", "workerCategory", "lat", "lng", "speedMps", "bearingDeg", "batteryPct", "accuracyM", "status", "lastWeatherTempC", "lastWeatherConditionAr", "lastWeatherConditionEn", "isSevereWeather", "isMockLocation", "withinGeofence", "recordedAt"]
     },
+    "MissionTrail": {
+      "title": "Mission Route History Trail",
+      "description": "Compact lazy-loaded GPS route breadcrumb trail for a single mission (max 250 points) to support timeline playback on the Live Map without continuous collection scans.",
+      "type": "object",
+      "properties": {
+        "missionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "managerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "points": { "type": "array", "description": "Bounded <= 250 chronological GPS trail points." },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["missionId", "employeeId", "managerId", "points", "updatedAt"]
+    },
     "Notification": {
       "title": "Notification",
       "description": "Bilingual operational alert or approval notification.",
@@ -335,6 +374,8 @@
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "recipientId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "managerId": { "type": "string", "maxLength": 128 },
+        "actorId": { "type": "string", "maxLength": 128 },
         "eventType": { "type": "string", "maxLength": 80 },
         "titleAr": { "type": "string", "maxLength": 200 },
         "titleEn": { "type": "string", "maxLength": 200 },
@@ -426,9 +467,17 @@
       "schema": { "$ref": "#/entities/AttendanceEvent" },
       "description": "Check-in/check-out attendance events inside Egypt."
     },
+    "/fm_attendance_photos/{attendanceId}": {
+      "schema": { "$ref": "#/entities/AttendancePhoto" },
+      "description": "Lazy-loaded compressed proof photos for attendance check-ins."
+    },
     "/fm_live_positions/{employeeId}": {
       "schema": { "$ref": "#/entities/LivePosition" },
       "description": "Latest live telemetry point for each field employee."
+    },
+    "/fm_mission_trails/{missionId}": {
+      "schema": { "$ref": "#/entities/MissionTrail" },
+      "description": "Compact GPS breadcrumb trail per mission, fetched lazily on Route Playback."
     },
     "/fm_notifications/{notifId}": {
       "schema": { "$ref": "#/entities/Notification" },

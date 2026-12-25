@@ -173,6 +173,34 @@ export interface WeatherSnapshot {
   fetchedAt: string;
 }
 
+export type AttendanceVerificationSource = 'SERVER_VERIFIED' | 'CLIENT_FALLBACK';
+
+export type AttendanceAnomalyFlag =
+  | 'CLOCK_SKEW'
+  | 'LOW_GPS_ACCURACY'
+  | 'IMPOSSIBLE_TRAVEL'
+  | 'WEATHER_UNVERIFIED'
+  | 'MOCK_LOCATION';
+
+export interface AttendancePhotoProof {
+  attendanceId: string;
+  userId: string;
+  managerId: string;
+  fileName: string;
+  mimeType: 'image/jpeg' | 'image/webp';
+  dataUrl: string;
+  byteSize: number;
+  createdAt: string;
+}
+
+export type ShiftComplianceStatus =
+  | 'ON_TIME'
+  | 'LATE'
+  | 'EARLY_LEAVE'
+  | 'OVERTIME'
+  | 'OFF_DAY'
+  | 'UNSCHEDULED';
+
 export interface AttendanceEvent {
   id: string;
   idempotencyKey: string;
@@ -195,6 +223,16 @@ export interface AttendanceEvent {
   isMockLocation: boolean;
   syncState: AttendanceSyncState;
   photoProofName: string | null;
+  photoProofId?: string | null;
+  verificationSource?: AttendanceVerificationSource;
+  clockSkewSec?: number | null;
+  anomalyFlags?: AttendanceAnomalyFlag[];
+  shiftId?: string | null;
+  shiftCode?: string | null;
+  shiftStatus?: ShiftComplianceStatus;
+  lateMinutes?: number | null;
+  earlyLeaveMinutes?: number | null;
+  overtimeMinutes?: number | null;
   notes: string;
   shiftDurationMinutes?: number;
 }
@@ -245,9 +283,36 @@ export interface LocationPing {
   recordedAt: string;
 }
 
+export type MissionTrailSource = 'GPS_PING' | 'CHECK_IN' | 'CHECK_OUT' | 'STATUS_CHANGE';
+
+export interface MissionTrailPoint {
+  lat: number;
+  lng: number;
+  recordedAt: string;
+  source: MissionTrailSource;
+  accuracyM?: number;
+  speedMps?: number;
+  bearingDeg?: number;
+  batteryPct?: number;
+  isMockLocation?: boolean;
+  status?: MissionStatus | 'STANDBY';
+  labelAr?: string;
+  labelEn?: string;
+}
+
+export interface MissionTrailRecord {
+  missionId: string;
+  employeeId: string;
+  managerId: string;
+  points: MissionTrailPoint[];
+  updatedAt: string;
+}
+
 export interface NotificationItem {
   id: string;
   recipientId: string;
+  managerId?: string | null;
+  actorId?: string | null;
   eventType: string;
   titleAr: string;
   titleEn: string;

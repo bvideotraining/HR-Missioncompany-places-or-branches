@@ -5,12 +5,14 @@ import {
   ClipboardList,
   Code2,
   Languages,
+  LayoutDashboard,
   LogOut,
   Map as MapIcon,
   MapPinCheck,
   Menu,
   Settings2,
   ShieldCheck,
+  SlidersHorizontal,
   TableProperties,
   Users,
   X,
@@ -36,14 +38,25 @@ import {
   getPublicAppStatus,
   isWorkspaceMetaSeeded,
   loadWorkspaceBootstrap,
+  refreshAttendanceSlice,
   resolveAuthUser,
   subscribeAppBranding,
   subscribeDirectoryFromDatabase,
+  subscribeOperationsFromDatabase,
   syncDirectoryFromDatabase,
   updateMyLocalePref,
 } from './firestoreRepo';
 import { getRoleLabel, t } from './i18n';
+import {
+  canAccessNavView,
+  getDefaultNavView,
+  hasPermission,
+  resolveEffectivePermissions,
+  type NavViewId,
+} from './permissions';
+import { flushOfflineAttendanceQueue } from './offlineSync';
 import { AuthScreen, type AuthScreenGateState } from './components/AuthScreen';
+import { ExecutiveDashboardView } from './components/ExecutiveDashboardView';
 import { LiveMapView } from './components/LiveMapView';
 import { CheckInWeatherView } from './components/CheckInWeatherView';
 import { MissionsView } from './components/MissionsView';
@@ -53,19 +66,11 @@ import { TeamPoliciesView } from './components/TeamPoliciesView';
 import { AdminSectionView } from './components/AdminSectionView';
 import { AuditSecurityView } from './components/AuditSecurityView';
 import { BlueprintApiView } from './components/BlueprintApiView';
+import { UserSettingsView } from './components/UserSettingsView';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 
-type NavView =
-  | 'map'
-  | 'checkin'
-  | 'missions'
-  | 'missionsRegistered'
-  | 'attendance'
-  | 'team'
-  | 'admin'
-  | 'audit'
-  | 'blueprint';
+type NavView = NavViewId;
 
 type AuthGateState = AuthScreenGateState;
 
@@ -82,7 +87,7 @@ export default function App() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [sessionUser, setSessionUser] = useState<UserRecord | null>(null);
   const authBusyRef = useRef(false);
-  const [activeView, setActiveView] = useState<NavView>('map');
+  const [activeView, setActiveView] = useState<NavView>('dashboard');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [showCreateMissionModal, setShowCreateMissionModal] = useState(false);
 
@@ -91,8 +96,12 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [syncingDirectory, setSyncingDirectory] = useState(false);
+  const [syncingOfflineQueue, setSyncingOfflineQueue] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [telemetryRunning, setTelemetryRunning] = useState(true);
+  const [pageVisible, setPageVisible] = useState<boolean>(
+    typeof document === 'undefined' ? true : document.visibilityState === 'visible'
+  );
   const [branding, setBranding] = useState<AppBrandingConfig>(() => readCachedBranding());
 
   const copy = t(locale);
@@ -159,6 +168,21 @@ export default function App() {
   const loadBootstrap = useCallback(async () => {
     if (!sessionUser) return;
     await loadBootstrapFor(sessionUser);
+  }, [sessionUser, loadBootstrapFor]);
+
+  const refreshAttendanceOnly = useCallback(async () => {
+    if (!sessionUser) return;
+    try {
+      const latestAttendance = await refreshAttendanceSlice({
+        id: sessionUser.id,
+        role: sessionUser.role,
+      });
+      setData((prev) => (prev ? { ...prev, attendance: latestAttendance } : prev));
+      setLastSyncedAt(new Date().toISOString());
+    } catch {
+      // Fallback to full refresh only if slice fetch fails
+      await loadBootstrapFor(sessionUser);
+    }
   }, [sessionUser, loadBootstrapFor]);
 
   const handleSyncDirectory = useCallback(async (): Promise<DirectorySyncSnapshot> => {
@@ -253,6 +277,58 @@ export default function App() {
       }
     );
   }, [authUidForSync, activeUserId, activeUserRole, activeUserStatus, hasBootstrapData]);
+
+  // Pause live operational Firestore listeners when tab is hidden to conserve free-tier quota
+  useEffect(() => {
+    const onVisibility = () => {
+      setPageVisible(document.visibilityState === 'visible');
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+
+  // Bounded real-time listeners for Live Positions, Missions, and Notifications
+  useEffect(() => {
+    if (
+      !authUidForSync ||
+      !activeUserId ||
+      !activeUserRole ||
+      activeUserStatus !== 'ACTIVE' ||
+      !hasBootstrapData ||
+      !telemetryRunning ||
+      !pageVisible
+    ) {
+      return;
+    }
+    return subscribeOperationsFromDatabase(
+      { id: activeUserId, role: activeUserRole },
+      {
+        onLivePositions: (livePositions) => {
+          setData((prev) => (prev ? { ...prev, livePositions } : prev));
+          setLastSyncedAt(new Date().toISOString());
+        },
+        onMissions: (missions) => {
+          setData((prev) => (prev ? { ...prev, missions } : prev));
+          setLastSyncedAt(new Date().toISOString());
+        },
+        onNotifications: (notifications) => {
+          setData((prev) => (prev ? { ...prev, notifications } : prev));
+          setLastSyncedAt(new Date().toISOString());
+        },
+        onError: (err) => {
+          console.error('Operational sync listener error:', err);
+        },
+      }
+    );
+  }, [
+    authUidForSync,
+    activeUserId,
+    activeUserRole,
+    activeUserStatus,
+    hasBootstrapData,
+    telemetryRunning,
+    pageVisible,
+  ]);
 
   // Check public bootstrap status and listen to Firebase Auth state
   useEffect(() => {
@@ -457,22 +533,71 @@ export default function App() {
     return { activeStaff, activeMissions, weatherAlerts, pendingApprovals };
   }, [data]);
 
-  const navItems: Array<{ id: NavView; label: string; icon: typeof MapIcon; badge?: number }> = [
-    { id: 'map', label: copy.navLiveMap, icon: MapIcon },
-    { id: 'checkin', label: copy.navCheckIn, icon: MapPinCheck },
-    { id: 'missions', label: copy.navMissions, icon: Briefcase },
-    { id: 'missionsRegistered', label: copy.navMissionsRegistered, icon: TableProperties },
-    { id: 'attendance', label: copy.navAttendance, icon: ClipboardList },
-    { id: 'team', label: copy.navTeam, icon: Users },
-    { id: 'admin', label: copy.navAdmin, icon: Settings2 },
-    { id: 'audit', label: copy.navAudit, icon: ShieldCheck, badge: unreadCount },
-    { id: 'blueprint', label: copy.navBlueprint, icon: Code2 },
-  ];
-
-  const currentNavLabel = navItems.find((n) => n.id === activeView)?.label ?? copy.brand;
-
   const actor: UserRecord | null = data?.actor ?? sessionUser;
   const categories: WorkerCategoryPolicy[] = data?.categories ?? [];
+
+  const effectivePerms = useMemo(
+    () => resolveEffectivePermissions(actor, data?.roles, data?.permissions),
+    [actor, data?.roles, data?.permissions]
+  );
+
+  const navItems: Array<{ id: NavView; label: string; icon: typeof MapIcon; badge?: number }> = useMemo(() => {
+    const all: Array<{ id: NavView; label: string; icon: typeof MapIcon; badge?: number }> = [
+      { id: 'dashboard', label: copy.navDashboard, icon: LayoutDashboard },
+      { id: 'map', label: copy.navLiveMap, icon: MapIcon },
+      { id: 'checkin', label: copy.navCheckIn, icon: MapPinCheck },
+      { id: 'missions', label: copy.navMissions, icon: Briefcase },
+      { id: 'missionsRegistered', label: copy.navMissionsRegistered, icon: TableProperties },
+      { id: 'attendance', label: copy.navAttendance, icon: ClipboardList },
+      { id: 'team', label: copy.navTeam, icon: Users },
+      { id: 'admin', label: copy.navAdmin, icon: Settings2 },
+      { id: 'audit', label: copy.navAudit, icon: ShieldCheck, badge: unreadCount },
+      { id: 'blueprint', label: copy.navBlueprint, icon: Code2 },
+      { id: 'settings', label: copy.navSettings, icon: SlidersHorizontal },
+    ];
+    if (!actor || actor.status !== 'ACTIVE') return all;
+    return all.filter((item) => canAccessNavView(item.id, actor, effectivePerms));
+  }, [actor, effectivePerms, copy, unreadCount]);
+
+  useEffect(() => {
+    if (!actor || actor.status !== 'ACTIVE') return;
+    if (!canAccessNavView(activeView, actor, effectivePerms)) {
+      setActiveView(getDefaultNavView(actor, effectivePerms));
+    }
+  }, [actor, activeView, effectivePerms]);
+
+  const currentNavLabel = navItems.find((n) => n.id === activeView)?.label ?? copy.brand;
+  const canCreateMission = hasPermission(effectivePerms, 'MISSIONS_CREATE');
+  const canRecordAttendance = hasPermission(effectivePerms, 'ATTENDANCE_RECORD');
+
+  const handleSyncOfflineQueue = useCallback(async () => {
+    if (!firebaseUser || !actor || actor.status !== 'ACTIVE' || !data || syncingOfflineQueue) {
+      return;
+    }
+    setSyncingOfflineQueue(true);
+    try {
+      const summary = await flushOfflineAttendanceQueue({
+        authUid: firebaseUser.uid,
+        actor,
+        users: data.users,
+        existingAttendance: data.attendance,
+      });
+      if (summary.synced > 0) {
+        await refreshAttendanceOnly();
+      }
+    } finally {
+      setSyncingOfflineQueue(false);
+    }
+  }, [firebaseUser, actor, data, syncingOfflineQueue, refreshAttendanceOnly]);
+
+  useEffect(() => {
+    if (!firebaseUser || !actor || actor.status !== 'ACTIVE' || !data) return;
+    const onOnline = () => {
+      void handleSyncOfflineQueue();
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [firebaseUser, actor, data, handleSyncOfflineQueue]);
 
   if (!authReady) {
     return (
@@ -658,24 +783,26 @@ export default function App() {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => {
-              if (activeView === 'missions') {
-                setShowCreateMissionModal(true);
-              } else {
-                setActiveView('checkin');
-              }
-            }}
-            className="shrink-0 whitespace-nowrap rounded-lg bg-[#0F4C81] px-4 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#0B3A63]"
-          >
-            {activeView === 'missions' ? copy.newMission : copy.quickCheckIn}
-          </button>
+          {(activeView === 'missions' ? canCreateMission : canRecordAttendance) && (
+            <button
+              type="button"
+              onClick={() => {
+                if (activeView === 'missions') {
+                  setShowCreateMissionModal(true);
+                } else {
+                  setActiveView('checkin');
+                }
+              }}
+              className="shrink-0 whitespace-nowrap rounded-lg bg-[#0F4C81] px-4 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#0B3A63]"
+            >
+              {activeView === 'missions' ? copy.newMission : copy.quickCheckIn}
+            </button>
+          )}
         </header>
 
         <main className="mx-auto w-full max-w-[1440px] flex-1 space-y-5 p-5">
-          {/* Flat single-row KPI strip (only on operational views) */}
-          {activeView !== 'blueprint' && (
+          {/* Flat single-row KPI strip (only on operational sub-views; dashboard renders its own analytics) */}
+          {activeView !== 'blueprint' && activeView !== 'dashboard' && activeView !== 'settings' && (
             <div className="grid grid-cols-2 divide-x divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white rtl:divide-x-reverse lg:grid-cols-4">
               <div className="px-5 py-3.5">
                 <div className="text-xs text-slate-500">{copy.activeFieldStaff}</div>
@@ -716,6 +843,23 @@ export default function App() {
             </div>
           ) : (
             <>
+              {activeView === 'dashboard' && (
+                <ExecutiveDashboardView
+                  locale={locale}
+                  users={data.users}
+                  departments={data.departments}
+                  branches={data.branches}
+                  categories={categories}
+                  shiftSchedules={data.shiftSchedules}
+                  missions={data.missions}
+                  attendance={data.attendance}
+                  livePositions={data.livePositions}
+                  telemetryRunning={telemetryRunning && pageVisible}
+                  onToggleTelemetry={handleToggleTelemetry}
+                  onNavigate={(view) => setActiveView(view)}
+                />
+              )}
+
               {activeView === 'map' && (
                 <LiveMapView
                   locale={locale}
@@ -723,8 +867,9 @@ export default function App() {
                   categories={categories}
                   users={data.users}
                   missions={data.missions}
+                  attendance={data.attendance}
                   livePositions={data.livePositions}
-                  wsConnected={true}
+                  wsConnected={telemetryRunning && pageVisible}
                   telemetryRunning={telemetryRunning}
                   onToggleTelemetry={handleToggleTelemetry}
                 />
@@ -737,10 +882,12 @@ export default function App() {
                   actor={actor}
                   users={data.users}
                   categories={categories}
+                  shiftSchedules={data.shiftSchedules}
                   missions={data.missions}
                   attendance={data.attendance}
                   sites={sites}
-                  onRefresh={loadBootstrap}
+                  onRefresh={refreshAttendanceOnly}
+                  onOpenSettings={() => setActiveView('settings')}
                 />
               )}
 
@@ -754,7 +901,7 @@ export default function App() {
                   branches={data.branches}
                   missions={data.missions}
                   sites={sites}
-                  onRefresh={loadBootstrap}
+                  onRefresh={telemetryRunning ? () => undefined : loadBootstrap}
                   showCreateModal={showCreateMissionModal}
                   setShowCreateModal={setShowCreateMissionModal}
                 />
@@ -773,6 +920,7 @@ export default function App() {
               {activeView === 'attendance' && (
                 <AttendanceLedgerView
                   locale={locale}
+                  actor={{ id: actor.id, role: actor.role }}
                   users={data.users}
                   categories={categories}
                   attendance={data.attendance}
@@ -819,18 +967,32 @@ export default function App() {
                   actor={actor}
                   auditLogs={data.auditLogs}
                   notifications={data.notifications}
-                  onRefresh={loadBootstrap}
+                  onRefresh={telemetryRunning ? () => undefined : loadBootstrap}
                 />
               )}
 
               {activeView === 'blueprint' && (
                 <BlueprintApiView locale={locale} actor={actor} />
               )}
+
+              {activeView === 'settings' && (
+                <UserSettingsView
+                  locale={locale}
+                  actor={actor}
+                  roles={data.roles}
+                  onToggleLocale={handleToggleLocale}
+                  onNavigate={(view) => setActiveView(view)}
+                />
+              )}
             </>
           )}
         </main>
       </div>
-      <OfflineIndicator locale={locale} />
+      <OfflineIndicator
+        locale={locale}
+        syncing={syncingOfflineQueue}
+        onSyncNow={handleSyncOfflineQueue}
+      />
     </div>
   );
 }

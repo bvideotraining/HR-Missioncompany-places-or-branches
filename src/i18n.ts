@@ -39,6 +39,7 @@ export function getRoleLabel(
 export const UI_COPY = {
   en: {
     brand: 'FieldMission',
+    navDashboard: 'Executive Dashboard',
     navLiveMap: 'Live Map',
     navCheckIn: 'Check-In & Weather',
     navMissions: 'Missions',
@@ -48,6 +49,7 @@ export const UI_COPY = {
     navAdmin: 'Administration',
     navAudit: 'Audit & Security',
     navBlueprint: 'Blueprint & API',
+    navSettings: 'My Settings',
     navNotifications: 'Notifications',
     switchRole: 'Active Role',
     language: 'Language',
@@ -105,6 +107,7 @@ export const UI_COPY = {
   },
   ar: {
     brand: 'المهام الميدانية',
+    navDashboard: 'لوحة القيادة التنفيذية',
     navLiveMap: 'الخريطة الحية',
     navCheckIn: 'الحضور والطقس',
     navMissions: 'المهام الميدانية',
@@ -114,6 +117,7 @@ export const UI_COPY = {
     navAdmin: 'الإدارة',
     navAudit: 'التدقيق والأمان',
     navBlueprint: 'المخطط والواجهة',
+    navSettings: 'إعداداتي',
     navNotifications: 'التنبيهات',
     switchRole: 'الدور النشط',
     language: 'اللغة',

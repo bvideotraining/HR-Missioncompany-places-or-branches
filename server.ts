@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
@@ -1043,6 +1044,209 @@ app.get('/v1/weather/live', async (req: Request, res: Response) => {
   }
   const snapshot = await fetchWeatherSnapshot(lat, lng);
   res.json({ weather: snapshot, cacheCells: getWeatherCacheSize() });
+});
+
+// Zero-IAM Firebase ID token verification against Google's public x509 certs (cached)
+let cachedFirebaseProjectId: string | null = null;
+function getFirebaseProjectId(): string | null {
+  if (cachedFirebaseProjectId) return cachedFirebaseProjectId;
+  try {
+    const raw = fs.readFileSync(path.resolve(process.cwd(), 'firebase-applet-config.json'), 'utf8');
+    const parsed = JSON.parse(raw) as { projectId?: unknown };
+    if (typeof parsed.projectId === 'string' && parsed.projectId.trim()) {
+      cachedFirebaseProjectId = parsed.projectId.trim();
+      return cachedFirebaseProjectId;
+    }
+  } catch {
+    // Config missing
+  }
+  return null;
+}
+
+let cachedGoogleCerts: { expiresAt: number; certs: Record<string, string> } | null = null;
+async function getGoogleSecureTokenCerts(): Promise<Record<string, string>> {
+  if (cachedGoogleCerts && cachedGoogleCerts.expiresAt > Date.now()) {
+    return cachedGoogleCerts.certs;
+  }
+  const resp = await fetch(
+    'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com'
+  );
+  if (!resp.ok) {
+    throw new Error('Unable to fetch Firebase public certificates.');
+  }
+  const cacheControl = resp.headers.get('cache-control') ?? '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const ttlSec = maxAgeMatch ? Math.min(3600, Math.max(60, Number(maxAgeMatch[1]))) : 300;
+  const certs = (await resp.json()) as Record<string, string>;
+  cachedGoogleCerts = { expiresAt: Date.now() + ttlSec * 1000, certs };
+  return certs;
+}
+
+function decodeBase64Url(input: string): Buffer {
+  const padded = input.replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (padded.length % 4)) % 4;
+  return Buffer.from(padded + '='.repeat(padLen), 'base64');
+}
+
+async function verifyFirebaseIdToken(token: string): Promise<{ uid: string; email?: string } | null> {
+  const projectId = getFirebaseProjectId();
+  if (!projectId) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const header = JSON.parse(decodeBase64Url(parts[0]).toString('utf8')) as {
+      alg?: string;
+      kid?: string;
+    };
+    const payload = JSON.parse(decodeBase64Url(parts[1]).toString('utf8')) as {
+      aud?: string;
+      iss?: string;
+      sub?: string;
+      exp?: number;
+      iat?: number;
+      email?: string;
+    };
+    if (header.alg !== 'RS256' || !header.kid) return null;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (payload.aud !== projectId) return null;
+    if (payload.iss !== `https://securetoken.google.com/${projectId}`) return null;
+    if (!payload.sub || typeof payload.sub !== 'string' || payload.sub.length > 128) return null;
+    if (!payload.exp || payload.exp <= nowSec) return null;
+    if (!payload.iat || payload.iat > nowSec + 300) return null;
+
+    const certs = await getGoogleSecureTokenCerts();
+    const cert = certs[header.kid];
+    if (!cert) return null;
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${parts[0]}.${parts[1]}`);
+    verifier.end();
+    const valid = verifier.verify(cert, decodeBase64Url(parts[2]));
+    if (!valid) return null;
+    return { uid: payload.sub, email: payload.email };
+  } catch {
+    return null;
+  }
+}
+
+// Server-side check-in verification: ZERO Firestore reads/writes!
+// Returns authoritative UTC timestamp, cached Open-Meteo weather, clock skew, and anomaly flags.
+app.post('/v1/attendance/verify', async (req: Request, res: Response) => {
+  const authHeader = String(req.headers.authorization ?? '');
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!bearer) {
+    res.status(401).json({ error: 'Authentication token required.' });
+    return;
+  }
+  const verifiedUser = await verifyFirebaseIdToken(bearer);
+  if (!verifiedUser) {
+    res.status(401).json({ error: 'Invalid or expired authentication token.' });
+    return;
+  }
+
+  const body = (req.body ?? {}) as {
+    lat?: unknown;
+    lng?: unknown;
+    accuracyM?: unknown;
+    capturedAtClient?: unknown;
+    previousLat?: unknown;
+    previousLng?: unknown;
+    previousRecordedAt?: unknown;
+    isMockLocation?: unknown;
+  };
+
+  const lat = Number(body.lat);
+  const lng = Number(body.lng);
+  const accuracyM = Number(body.accuracyM ?? 20);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || !Number.isFinite(accuracyM)) {
+    res.status(400).json({ error: 'Valid lat, lng, and accuracyM are required.' });
+    return;
+  }
+  if (!isInsideEgypt(lat, lng)) {
+    res.status(400).json({ error: 'Check-in coordinates must be inside Egypt.' });
+    return;
+  }
+
+  const nowMs = Date.now();
+  const serverRecordedAt = new Date(nowMs).toISOString();
+
+  let clockSkewSec: number | null = null;
+  const anomalyFlags: string[] = [];
+
+  if (typeof body.capturedAtClient === 'string') {
+    const clientMs = Date.parse(body.capturedAtClient);
+    if (Number.isFinite(clientMs)) {
+      clockSkewSec = Math.round((nowMs - clientMs) / 1000);
+      if (Math.abs(clockSkewSec) > 120) {
+        anomalyFlags.push('CLOCK_SKEW');
+      }
+    }
+  }
+
+  if (accuracyM > 150) {
+    anomalyFlags.push('LOW_GPS_ACCURACY');
+  }
+
+  if (body.isMockLocation === true) {
+    anomalyFlags.push('MOCK_LOCATION');
+  }
+
+  const prevLat = Number(body.previousLat);
+  const prevLng = Number(body.previousLng);
+  const prevTimeMs =
+    typeof body.previousRecordedAt === 'string' ? Date.parse(body.previousRecordedAt) : NaN;
+  if (
+    Number.isFinite(prevLat) &&
+    Number.isFinite(prevLng) &&
+    Number.isFinite(prevTimeMs) &&
+    nowMs > prevTimeMs
+  ) {
+    const distM = haversineMeters(prevLat, prevLng, lat, lng);
+    const hours = (nowMs - prevTimeMs) / 3_600_000;
+    if (distM > 2000 && hours > 0 && hours < 24) {
+      const speedKmh = distM / 1000 / hours;
+      if (speedKmh > 160) {
+        anomalyFlags.push('IMPOSSIBLE_TRAVEL');
+      }
+    }
+  }
+
+  let weather;
+  try {
+    weather = await fetchWeatherSnapshot(lat, lng);
+  } catch {
+    weather = {
+      id: `ws-unavail-${nowMs}`,
+      gridKey: `${lat.toFixed(2)}:${lng.toFixed(2)}`,
+      lat,
+      lng,
+      availability: 'UNAVAILABLE',
+      provider: 'open_meteo',
+      conditionCode: 'UNAVAILABLE',
+      conditionAr: 'الطقس غير متاح',
+      conditionEn: 'Weather Unavailable',
+      temperatureC: 0,
+      feelsLikeC: 0,
+      humidityPct: 0,
+      windSpeedKmh: 0,
+      precipitationMm: 0,
+      isSevereAlert: false,
+      cacheHit: false,
+      fetchedAt: serverRecordedAt,
+    };
+  }
+
+  if (weather.availability === 'UNAVAILABLE') {
+    anomalyFlags.push('WEATHER_UNVERIFIED');
+  }
+
+  res.json({
+    serverRecordedAt,
+    verificationSource: 'SERVER_VERIFIED',
+    clockSkewSec,
+    anomalyFlags,
+    weather,
+  });
 });
 
 // Egypt Geocoding Search & Reverse Lookup (Nominatim + Photon + local fallback)
@@ -2540,8 +2744,35 @@ async function startServer() {
   // Vite Dev Middleware or Static Production Build
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
+    });
+    // Vite 8's /@vite/client still calls transport.connect() against port 24678
+    // even when hmr/ws are false in middleware mode. Disable both the connect
+    // attempt and HMR send errors so neither "WebSocket closed without opened."
+    // nor "SendBeforeConnectError" fires when plugins call import.meta.hot.send().
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (!result) return next();
+        const patched = result.code
+          .replace(
+            'transport.connect(createHMRHandler(handleMessage));',
+            '/* HMR WebSocket disabled in middleware mode */'
+          )
+          .replace(
+            'throw new SendBeforeConnectError("send was called before connect");',
+            'return;'
+          )
+          .replace(
+            'wsTransport.send(data);',
+            'return;'
+          );
+        res.setHeader('Cache-Control', 'no-cache');
+        res.type('application/javascript').send(patched);
+      } catch (err) {
+        next(err);
+      }
     });
     app.use(vite.middlewares);
   } else {

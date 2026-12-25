@@ -424,7 +424,9 @@ service cloud.firestore {
           'eventType', 'lat', 'lng', 'accuracyM', 'addressLabelAr', 'addressLabelEn',
           'distanceFromTargetM', 'withinGeofence', 'weather', 'capturedAtClient',
           'recordedAtServer', 'timezone', 'isMockLocation', 'syncState',
-          'photoProofName', 'notes', 'shiftDurationMinutes'
+          'photoProofName', 'photoProofId', 'verificationSource', 'clockSkewSec',
+          'anomalyFlags', 'shiftId', 'shiftCode', 'shiftStatus', 'lateMinutes',
+          'earlyLeaveMinutes', 'overtimeMinutes', 'notes', 'shiftDurationMinutes'
         ])
         && isValidId(data.id)
         && isBoundedStr(data.idempotencyKey, 8, 128)
@@ -447,8 +449,39 @@ service cloud.firestore {
         && data.isMockLocation is bool
         && data.syncState in ['SYNCED', 'OFFLINE_QUEUED', 'FLAGGED']
         && isOptStr(data, 'photoProofName', 200)
+        && isOptStr(data, 'photoProofId', 128)
+        && (!('verificationSource' in data) || data.verificationSource == null || data.verificationSource in ['SERVER_VERIFIED', 'CLIENT_FALLBACK'])
+        && isOptNum(data, 'clockSkewSec')
+        && isOptBoundedList(data, 'anomalyFlags', 8)
+        && isOptStr(data, 'shiftId', 128)
+        && isOptStr(data, 'shiftCode', 64)
+        && (!('shiftStatus' in data) || data.shiftStatus == null || data.shiftStatus in ['ON_TIME', 'LATE', 'EARLY_LEAVE', 'OVERTIME', 'OFF_DAY', 'UNSCHEDULED'])
+        && isOptNum(data, 'lateMinutes')
+        && isOptNum(data, 'earlyLeaveMinutes')
+        && isOptNum(data, 'overtimeMinutes')
         && isBoundedStr(data.notes, 0, 600)
         && isOptNum(data, 'shiftDurationMinutes');
+    }
+
+    function isValidAttendancePhoto(data, attendanceId) {
+      return data.keys().hasAll([
+          'attendanceId', 'userId', 'managerId', 'fileName',
+          'mimeType', 'dataUrl', 'byteSize', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'attendanceId', 'userId', 'managerId', 'fileName',
+          'mimeType', 'dataUrl', 'byteSize', 'createdAt'
+        ])
+        && data.attendanceId == attendanceId
+        && isValidId(data.attendanceId)
+        && isValidId(data.userId)
+        && isValidId(data.managerId)
+        && isBoundedStr(data.fileName, 1, 160)
+        && data.mimeType in ['image/jpeg', 'image/webp']
+        && isBoundedStr(data.dataUrl, 32, 90000)
+        && data.dataUrl.matches('^data:image/(jpeg|webp);base64,[A-Za-z0-9+/=]+$')
+        && data.byteSize is int && data.byteSize >= 1 && data.byteSize <= 90000
+        && isBoundedStr(data.createdAt, 10, 40);
     }
 
     function isValidLivePosition(data) {
@@ -486,12 +519,26 @@ service cloud.firestore {
         && isBoundedStr(data.recordedAt, 10, 40);
     }
 
+    function isValidMissionTrail(data, missionId) {
+      return data.keys().hasAll(['missionId', 'employeeId', 'managerId', 'points', 'updatedAt'])
+        && data.keys().hasOnly(['missionId', 'employeeId', 'managerId', 'points', 'updatedAt'])
+        && data.missionId == missionId
+        && isValidId(data.missionId)
+        && isValidId(data.employeeId)
+        && isValidId(data.managerId)
+        && data.points is list && data.points.size() <= 250
+        && (data.points.size() == 0 || data.points[0] is map)
+        && isBoundedStr(data.updatedAt, 10, 40);
+    }
+
     function isValidNotification(data) {
       return data.keys().hasAll(['id', 'recipientId', 'eventType', 'titleAr', 'titleEn', 'bodyAr', 'bodyEn', 'createdAt'])
-        && data.keys().hasOnly(['id', 'recipientId', 'eventType', 'titleAr', 'titleEn', 'bodyAr', 'bodyEn', 'readAt', 'createdAt'])
+        && data.keys().hasOnly(['id', 'recipientId', 'managerId', 'actorId', 'eventType', 'titleAr', 'titleEn', 'bodyAr', 'bodyEn', 'readAt', 'createdAt'])
         && isValidId(data.id)
         && isValidId(data.recipientId)
-        && isBoundedStr(data.eventType, 1, 80)
+        && isOptStr(data, 'managerId', 128)
+        && isOptStr(data, 'actorId', 128)
+        && isBoundedStr(data.eventType, 1, 80) && data.eventType.matches('^[A-Z0-9_]+$')
         && isBoundedStr(data.titleAr, 0, 200)
         && isBoundedStr(data.titleEn, 0, 200)
         && isBoundedStr(data.bodyAr, 0, 600)
@@ -507,7 +554,7 @@ service cloud.firestore {
         && isOptStr(data, 'actorId', 128)
         && data.actorAuthUid == request.auth.uid
         && isBoundedStr(data.actorName, 1, 160)
-        && isBoundedStr(data.action, 1, 80)
+        && isBoundedStr(data.action, 2, 80) && data.action.matches('^[A-Z0-9_]+$')
         && isBoundedStr(data.entityType, 1, 80)
         && isBoundedStr(data.entityId, 1, 128)
         && isBoundedStr(data.ipAddress, 1, 64)
@@ -598,15 +645,11 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(uid);
     }
 
-    // Meta counters & seeding flag
+    // Meta counters & seeding flag (locked to SUPER_ADMIN; avoids shared counter contention/writes)
     match /fm_meta/{docId} {
       allow get: if isSignedIn() && isValidId(docId);
       allow list: if isAdmin();
-      allow create: if isSignedIn() && isValidId(docId) && isValidMeta(incoming()) && isAdmin();
-      allow update: if isActiveUser() && isValidId(docId) && isValidMeta(incoming()) && (
-        isAdmin() ||
-        (incoming().seeded == existing().seeded && incoming().diff(existing()).affectedKeys().hasOnly(['nextAuditId', 'nextMissionSeq', 'updatedAt']))
-      );
+      allow create, update: if isAdmin() && isValidId(docId) && isValidMeta(incoming());
       allow delete: if false;
     }
 
@@ -759,6 +802,20 @@ service cloud.firestore {
       allow update, delete: if isAdmin() && isValidId(attendanceId);
     }
 
+    // Attendance proof photos (lazy-loaded separately to keep list queries small & free-tier friendly)
+    match /fm_attendance_photos/{attendanceId} {
+      allow get: if isSignedIn() && isValidId(attendanceId) && (
+        isAdmin() ||
+        (isActiveUser() && (existing().userId == myUserId() || (isManager() && existing().managerId == myUserId())))
+      );
+      allow list: if isAdmin();
+      allow create: if isSignedIn() && isValidId(attendanceId) && isValidAttendancePhoto(incoming(), attendanceId) && (
+        isAdmin() ||
+        (isActiveUser() && (incoming().userId == myUserId() || (isManager() && incoming().managerId == myUserId())))
+      );
+      allow update, delete: if isAdmin() && isValidId(attendanceId);
+    }
+
     // Live employee positions
     match /fm_live_positions/{employeeId} {
       allow get: if isSignedIn() && isValidId(employeeId) && (
@@ -776,29 +833,107 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(employeeId);
     }
 
-    // Bilingual notifications inbox
-    match /fm_notifications/{notifId} {
-      allow get: if isSignedIn() && isValidId(notifId) && (
+    // Compact mission GPS route history trails (lazy-loaded on Route Playback)
+    match /fm_mission_trails/{missionId} {
+      allow get: if isSignedIn() && isValidId(missionId) && (
         isAdmin() ||
-        (isActiveUser() && (existing().recipientId == myUserId() || isManager()))
+        (isActiveUser() && (existing().employeeId == myUserId() || (isManager() && existing().managerId == myUserId())))
       );
       allow list: if isSignedIn() && (
         isAdmin() ||
-        (isActiveUser() && (resource.data.recipientId == myUserId() || isManager()))
+        (isActiveUser() && (resource.data.employeeId == myUserId() || (isManager() && resource.data.managerId == myUserId())))
       );
-      allow create: if isSignedIn() && isValidId(notifId) && isValidNotification(incoming());
+      allow create: if isSignedIn() && isValidId(missionId) && isValidMissionTrail(incoming(), missionId) && (
+        isAdmin() ||
+        (isActiveUser() && (incoming().employeeId == myUserId() || (isManager() && incoming().managerId == myUserId())))
+      );
+      allow update: if isSignedIn() && isValidId(missionId) && isValidMissionTrail(incoming(), missionId) && (
+        isAdmin() ||
+        (
+          isActiveUser() &&
+          incoming().missionId == existing().missionId &&
+          incoming().employeeId == existing().employeeId &&
+          incoming().managerId == existing().managerId &&
+          (incoming().employeeId == myUserId() || (isManager() && incoming().managerId == myUserId()))
+        )
+      );
+      allow delete: if isAdmin() && isValidId(missionId);
+    }
+
+    // Bilingual notifications inbox (strictly scoped to recipient, assigned direct manager, or super admin)
+    match /fm_notifications/{notifId} {
+      allow get: if isSignedIn() && isValidId(notifId) && (
+        isAdmin() ||
+        (isActiveUser() && (existing().recipientId == myUserId() || (isManager() && existing().managerId == myUserId())))
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        (isActiveUser() && (resource.data.recipientId == myUserId() || (isManager() && resource.data.managerId == myUserId())))
+      );
+      allow create: if isSignedIn() && isValidId(notifId) && isValidNotification(incoming()) && (
+        isAdmin() ||
+        (
+          isActiveUser() &&
+          (!('actorId' in incoming()) || incoming().actorId == myUserId()) &&
+          (
+            incoming().recipientId == myUserId() ||
+            (isManager() && incoming().managerId == myUserId()) ||
+            (
+              exists(/databases/$(database)/documents/fm_users/$(myUserId())) &&
+              incoming().recipientId == get(/databases/$(database)/documents/fm_users/$(myUserId())).data.managerId
+            )
+          )
+        ) ||
+        (
+          hasAuthLink() &&
+          authLink().status == 'PENDING_APPROVAL' &&
+          incoming().recipientId == 'u-admin-1' &&
+          incoming().eventType == 'ACCOUNT_PENDING_APPROVAL' &&
+          (!('actorId' in incoming()) || incoming().actorId == myUserId())
+        )
+      );
       allow update: if isSignedIn() && isValidId(notifId) && isValidNotification(incoming()) && (
         isAdmin() ||
-        (isActiveUser() && (existing().recipientId == myUserId() || isManager()) && incoming().diff(existing()).affectedKeys().hasOnly(['readAt']))
+        (
+          isActiveUser() &&
+          (existing().recipientId == myUserId() || (isManager() && existing().managerId == myUserId())) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['readAt'])
+        )
       );
       allow delete: if isAdmin() && isValidId(notifId);
     }
 
-    // Immutable append-only audit logs
+    // Immutable append-only audit logs (bound to caller authUid and active userId)
     match /fm_audit_logs/{logId} {
       allow get: if isAdmin() && isValidId(logId);
       allow list: if isAdmin();
-      allow create: if isSignedIn() && isValidId(logId) && isValidAuditLog(incoming());
+      allow create: if isSignedIn() && isValidId(logId) && isValidAuditLog(incoming()) && (
+        isAdmin() ||
+        (
+          isActiveUser() &&
+          incoming().actorId == myUserId() &&
+          incoming().action in [
+            'ATTENDANCE_CHECK_IN',
+            'ATTENDANCE_CHECK_OUT',
+            'MISSION_CREATED',
+            'MISSION_STATUS_CHANGED',
+            'MISSION_APPROVED',
+            'MISSION_REJECTED',
+            'MISSION_CANCELLED',
+            'MISSION_EN_ROUTE',
+            'MISSION_ARRIVED',
+            'MISSION_IN_PROGRESS',
+            'MISSION_COMPLETED',
+            'DEVICE_REVOKED',
+            'USER_APPROVED',
+            'USER_REJECTED'
+          ]
+        ) ||
+        (
+          (!hasAuthLink() || authLink().status == 'PENDING_APPROVAL') &&
+          incoming().action in ['USER_SELF_REGISTERED', 'ADMIN_BOOTSTRAPPED']
+        )
+      );
       allow update, delete: if false;
     }
   }

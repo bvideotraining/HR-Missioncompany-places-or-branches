@@ -81,12 +81,21 @@ export async function exportAttendanceLedgerToXlsx(params: {
         'المسافة عن الهدف (م)',
         'دقة GPS (م)',
         'مدة الوردية (دقيقة)',
+        'كود الوردية',
+        'الالتزام بالوردية',
+        'تأخير (دقيقة)',
+        'انصراف مبكر (دقيقة)',
+        'وقت إضافي (دقيقة)',
         'وقت الخادم (UTC)',
         'وقت الجهاز',
         'المنطقة الزمنية',
         'حالة المزامنة',
         'موقع وهمي',
+        'مصدر التحقق',
+        'فرق الساعة (ث)',
+        'ملاحظات التحقق',
         'صورة الإثبات',
+        'حالة الصورة',
         'مفتاح عدم التكرار',
         'ملاحظات',
       ]
@@ -105,12 +114,21 @@ export async function exportAttendanceLedgerToXlsx(params: {
         'Distance (m)',
         'GPS Accuracy (m)',
         'Shift Duration (min)',
+        'Shift Code',
+        'Shift Status',
+        'Late (min)',
+        'Early Leave (min)',
+        'Overtime (min)',
         'Server Time (ISO)',
         'Client Time (ISO)',
         'Timezone',
         'Sync State',
         'Mock GPS Flagged',
+        'Verification Source',
+        'Clock Skew (s)',
+        'Anomaly Flags',
         'Photo Proof',
+        'Photo Status',
         'Idempotency Key',
         'Notes',
       ];
@@ -156,12 +174,29 @@ export async function exportAttendanceLedgerToXlsx(params: {
         nCell(r.distanceFromTargetM ?? null, '0.0'),
         nCell(r.accuracyM, '0.0'),
         nCell(r.shiftDurationMinutes ?? null, '0'),
+        sCell(r.shiftCode ?? '—'),
+        sCell(r.shiftStatus ?? '—', r.shiftStatus === 'LATE' || r.shiftStatus === 'EARLY_LEAVE'),
+        nCell(r.lateMinutes ?? null, '0'),
+        nCell(r.earlyLeaveMinutes ?? null, '0'),
+        nCell(r.overtimeMinutes ?? null, '0'),
         sCell(r.recordedAtServer),
         sCell(r.capturedAtClient),
         sCell(r.timezone),
         sCell(syncLabel, r.syncState === 'FLAGGED'),
         bCell(r.isMockLocation, locale, true),
+        sCell(
+          r.verificationSource === 'SERVER_VERIFIED'
+            ? isAr
+              ? 'موثّق من الخادم'
+              : 'SERVER_VERIFIED'
+            : isAr
+              ? 'احتياطي من الجهاز'
+              : r.verificationSource ?? 'CLIENT_FALLBACK'
+        ),
+        nCell(r.clockSkewSec ?? null, '0'),
+        sCell(Array.isArray(r.anomalyFlags) && r.anomalyFlags.length > 0 ? r.anomalyFlags.join(', ') : '—', Array.isArray(r.anomalyFlags) && r.anomalyFlags.length > 0),
         sCell(r.photoProofName ?? '—'),
+        sCell(r.photoProofId ? (isAr ? 'مرفقة' : 'ATTACHED') : r.photoProofName ? (isAr ? 'اسم فقط' : 'NAME_ONLY') : (isAr ? 'غير مرفقة' : 'NONE')),
         sCell(r.idempotencyKey),
         sCell(r.notes || '—'),
       ];

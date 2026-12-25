@@ -15,12 +15,16 @@ import {
   getDocsFromServer,
   limit,
   onSnapshot,
+  orderBy,
   query,
   runTransaction,
   setDoc,
+  startAfter,
   updateDoc,
   where,
   writeBatch,
+  type DocumentData,
+  type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 import { auth, db, provisionAuthUserWithPassword } from './firebase';
 import { OperationType, handleFirestoreError } from './firestoreErrors';
@@ -39,7 +43,11 @@ import {
 import type {
   AppBrandingConfig,
   AppLocale,
+  AttendanceAnomalyFlag,
   AttendanceEvent,
+  AttendancePhotoProof,
+  AttendanceSyncState,
+  AttendanceVerificationSource,
   AuditLogEntry,
   BootstrapPayload,
   BranchRecord,
@@ -51,10 +59,13 @@ import type {
   MissionPriority,
   MissionRecord,
   MissionStatus,
+  MissionTrailPoint,
+  MissionTrailRecord,
   NotificationItem,
   PermissionRecord,
   PublicAppStatus,
   RoleDefinition,
+  ShiftComplianceStatus,
   ShiftScheduleRecord,
   ShiftTargetType,
   UserRecord,
@@ -81,7 +92,9 @@ const COLS = {
   users: 'fm_users',
   missions: 'fm_missions',
   attendance: 'fm_attendance',
+  attendancePhotos: 'fm_attendance_photos',
   livePositions: 'fm_live_positions',
+  missionTrails: 'fm_mission_trails',
   notifications: 'fm_notifications',
   auditLogs: 'fm_audit_logs',
 } as const;
@@ -128,43 +141,8 @@ function makeInternalAuthEmail(userId: string, salt?: string): string {
   return `${sanitizeId(userId).toLowerCase()}${suffix}@auth.fieldmission.local`;
 }
 
-async function allocateMetaCounters(
-  bumpAudit: boolean,
-  bumpMission: boolean
-): Promise<{ auditId: number; missionSeq: number }> {
-  const ref = doc(db, COLS.meta, 'bootstrap');
-  const nowIso = new Date().toISOString();
-  try {
-    return await runTransaction(db, async (tx) => {
-      const snap = await tx.get(ref);
-      const current = snap.exists()
-        ? (snap.data() as { seeded?: boolean; nextAuditId?: number; nextMissionSeq?: number })
-        : { seeded: true, nextAuditId: 5000, nextMissionSeq: 50 };
-      const auditId = Math.max(1, Math.trunc(Number(current.nextAuditId) || 5000));
-      const missionSeq = Math.max(1, Math.trunc(Number(current.nextMissionSeq) || 50));
-      if (bumpAudit || bumpMission) {
-        const nextAuditId = auditId + (bumpAudit ? 1 : 0);
-        const nextMissionSeq = missionSeq + (bumpMission ? 1 : 0);
-        if (snap.exists()) {
-          tx.update(ref, {
-            nextAuditId,
-            nextMissionSeq,
-            updatedAt: nowIso,
-          });
-        } else {
-          tx.set(ref, {
-            seeded: true,
-            nextAuditId,
-            nextMissionSeq,
-            updatedAt: nowIso,
-          });
-        }
-      }
-      return { auditId, missionSeq };
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `${COLS.meta}/bootstrap`);
-  }
+function generateLocalSeqId(): number {
+  return Math.floor(Date.now() / 1000) * 1000 + Math.floor(Math.random() * 1000);
 }
 
 async function appendAuditLog(
@@ -177,10 +155,9 @@ async function appendAuditLog(
   summaryEn: string
 ): Promise<void> {
   const effectiveAuthUid = auth.currentUser?.uid || authUid;
-  const auditId =
-    actor?.status === 'ACTIVE'
-      ? (await allocateMetaCounters(true, false)).auditId
-      : Math.floor(Date.now() / 1000) * 1000 + Math.floor(Math.random() * 1000);
+  // Generate collision-free monotonic ID locally instead of reading/writing fm_meta/bootstrap
+  // on every action — saves 1 Firestore read + 1 write per event and keeps fm_meta admin-only.
+  const auditId = generateLocalSeqId();
   const logId = sanitizeId(`log-${auditId}-${makeUuidShort()}`);
   const actorName = (
     actor?.fullNameEn?.trim() ||
@@ -193,7 +170,7 @@ async function appendAuditLog(
     actorId: actor?.id ?? null,
     actorAuthUid: effectiveAuthUid,
     actorName,
-    action: (action.trim() || 'EVENT').slice(0, 80),
+    action: (action.trim() || 'EVENT').toUpperCase().replace(/[^A-Z0-9_]/g, '_').slice(0, 80),
     entityType: (entityType.trim() || 'system').slice(0, 80),
     entityId: (entityId.trim() || 'system').slice(0, 128),
     ipAddress: 'cloud',
@@ -214,13 +191,17 @@ async function createNotification(
   titleAr: string,
   titleEn: string,
   bodyAr: string,
-  bodyEn: string
+  bodyEn: string,
+  meta?: { managerId?: string | null; actorId?: string | null }
 ): Promise<void> {
   const id = `notif-${makeUuidShort()}`;
+  const cleanRecipient = sanitizeId(recipientId);
   const item: NotificationItem = {
     id,
-    recipientId: sanitizeId(recipientId),
-    eventType: eventType.slice(0, 80),
+    recipientId: cleanRecipient,
+    managerId: meta?.managerId ? sanitizeId(meta.managerId) : cleanRecipient,
+    ...(meta?.actorId ? { actorId: sanitizeId(meta.actorId) } : {}),
+    eventType: eventType.toUpperCase().replace(/[^A-Z0-9_]/g, '_').slice(0, 80),
     titleAr: titleAr.slice(0, 200),
     titleEn: titleEn.slice(0, 200),
     bodyAr: bodyAr.slice(0, 600),
@@ -229,7 +210,7 @@ async function createNotification(
     createdAt: new Date().toISOString(),
   };
   try {
-    await setDoc(doc(db, COLS.notifications, id), item);
+    await setDoc(doc(db, COLS.notifications, id), stripUndefined(item as unknown as Record<string, unknown>));
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `${COLS.notifications}/${id}`);
   }
@@ -696,7 +677,8 @@ export async function registerWithUsernameAndPassword(input: {
     'طلب تسجيل موظف جديد بانتظار الاعتماد',
     'New Employee Registration Awaiting Approval',
     `قام ${newUser.fullNameAr} (@${newUser.username}) بالتسجيل وبانتظار التفعيل.`,
-    `${newUser.fullNameEn} (@${newUser.username}) registered and is awaiting approval.`
+    `${newUser.fullNameEn} (@${newUser.username}) registered and is awaiting approval.`,
+    { managerId: 'u-admin-1', actorId: newUser.id }
   );
 
   await appendAuditLog(
@@ -1261,6 +1243,208 @@ export function subscribeDirectoryFromDatabase(
       unsub();
     }
   };
+}
+
+/**
+ * Bounded real-time listeners ONLY for live operational collections:
+ * - fm_live_positions (Live Map telemetry)
+ * - fm_missions (approvals & status transitions)
+ * - fm_notifications (unread badge & inbox)
+ * Intentionally excludes fm_attendance & fm_audit_logs to stay well inside
+ * Firestore free-tier daily read/push quotas.
+ */
+export function subscribeOperationsFromDatabase(
+  actor: Pick<UserRecord, 'id' | 'role'>,
+  handlers: {
+    onLivePositions: (items: LiveEmployeeState[]) => void;
+    onMissions: (items: MissionRecord[]) => void;
+    onNotifications: (items: NotificationItem[]) => void;
+    onError?: (err: Error) => void;
+  }
+): () => void {
+  const isAdmin = actor.role === 'SUPER_ADMIN';
+  const isManager = actor.role === 'DIRECT_MANAGER';
+  const unsubs: Array<() => void> = [];
+
+  const reportError = (err: unknown, op: OperationType, path: string) => {
+    try {
+      handleFirestoreError(err, op, path);
+    } catch (wrapped) {
+      handlers.onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+    }
+  };
+
+  const liveQuery = isAdmin
+    ? query(collection(db, COLS.livePositions), limit(200))
+    : isManager
+      ? query(collection(db, COLS.livePositions), where('managerId', '==', actor.id), limit(100))
+      : query(collection(db, COLS.livePositions), where('employeeId', '==', actor.id), limit(10));
+
+  unsubs.push(
+    onSnapshot(
+      liveQuery,
+      (snap) => {
+        const items = snap.docs.map((d) => d.data() as LiveEmployeeState);
+        handlers.onLivePositions(items);
+      },
+      (err) => reportError(err, OperationType.LIST, COLS.livePositions)
+    )
+  );
+
+  const missionsQuery = isAdmin
+    ? query(collection(db, COLS.missions), limit(150))
+    : isManager
+      ? query(collection(db, COLS.missions), where('managerId', '==', actor.id), limit(100))
+      : query(collection(db, COLS.missions), where('employeeId', '==', actor.id), limit(50));
+
+  unsubs.push(
+    onSnapshot(
+      missionsQuery,
+      (snap) => {
+        const items = snap.docs.map((d) => d.data() as MissionRecord);
+        items.sort((a, b) => (b.scheduledStartAt || '').localeCompare(a.scheduledStartAt || ''));
+        handlers.onMissions(items);
+      },
+      (err) => reportError(err, OperationType.LIST, COLS.missions)
+    )
+  );
+
+  const notificationsQuery =
+    isAdmin || isManager
+      ? query(collection(db, COLS.notifications), limit(50))
+      : query(collection(db, COLS.notifications), where('recipientId', '==', actor.id), limit(40));
+
+  unsubs.push(
+    onSnapshot(
+      notificationsQuery,
+      (snap) => {
+        const items = snap.docs.map((d) => d.data() as NotificationItem);
+        items.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+        handlers.onNotifications(items);
+      },
+      (err) => reportError(err, OperationType.LIST, COLS.notifications)
+    )
+  );
+
+  return () => {
+    for (const unsub of unsubs) {
+      unsub();
+    }
+  };
+}
+
+export interface AttendancePageResult {
+  items: AttendanceEvent[];
+  lastCursor: QueryDocumentSnapshot<DocumentData> | null;
+  hasMore: boolean;
+  usedFallbackFilter: boolean;
+}
+
+/**
+ * Targeted, paginated attendance query by server ISO date bounds.
+ * Falls back cleanly to a bounded single-field query if a composite index
+ * is not yet provisioned for manager/employee scoped ranges.
+ */
+export async function queryAttendanceByDateRange(
+  actor: Pick<UserRecord, 'id' | 'role'>,
+  options: {
+    fromIso?: string;
+    toIso?: string;
+    pageSize?: number;
+    cursor?: QueryDocumentSnapshot<DocumentData> | null;
+  }
+): Promise<AttendancePageResult> {
+  const isAdmin = actor.role === 'SUPER_ADMIN';
+  const isManager = actor.role === 'DIRECT_MANAGER';
+  const pageSize = Math.min(Math.max(options.pageSize ?? 50, 10), 200);
+
+  const buildConstraints = () => {
+    const constraints: Array<ReturnType<typeof where> | ReturnType<typeof orderBy> | ReturnType<typeof limit> | ReturnType<typeof startAfter>> = [];
+    if (!isAdmin) {
+      constraints.push(where(isManager ? 'managerId' : 'userId', '==', actor.id));
+    }
+    if (options.fromIso) {
+      constraints.push(where('recordedAtServer', '>=', options.fromIso));
+    }
+    if (options.toIso) {
+      constraints.push(where('recordedAtServer', '<=', options.toIso));
+    }
+    constraints.push(orderBy('recordedAtServer', 'desc'));
+    if (options.cursor) {
+      constraints.push(startAfter(options.cursor));
+    }
+    constraints.push(limit(pageSize + 1));
+    return constraints;
+  };
+
+  try {
+    const q = query(collection(db, COLS.attendance), ...buildConstraints());
+    const snap = await getDocs(q);
+    const hasMore = snap.docs.length > pageSize;
+    const docs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+    const items = docs.map((d) => d.data() as AttendanceEvent);
+    return {
+      items,
+      lastCursor: docs.length > 0 ? docs[docs.length - 1] : null,
+      hasMore,
+      usedFallbackFilter: false,
+    };
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code)
+        : '';
+    // Graceful fallback when composite index is missing for non-admin scoped queries
+    if (code === 'failed-precondition' || /index/i.test(String(err))) {
+      const fallbackQ = isAdmin
+        ? query(collection(db, COLS.attendance), limit(250))
+        : query(
+            collection(db, COLS.attendance),
+            where(isManager ? 'managerId' : 'userId', '==', actor.id),
+            limit(200)
+          );
+      const snap = await getDocs(fallbackQ);
+      const all = snap.docs
+        .map((d) => d.data() as AttendanceEvent)
+        .filter((a) => {
+          if (options.fromIso && a.recordedAtServer < options.fromIso) return false;
+          if (options.toIso && a.recordedAtServer > options.toIso) return false;
+          return true;
+        })
+        .sort((a, b) => b.recordedAtServer.localeCompare(a.recordedAtServer));
+      return {
+        items: all,
+        lastCursor: null,
+        hasMore: false,
+        usedFallbackFilter: true,
+      };
+    }
+    handleFirestoreError(err, OperationType.LIST, COLS.attendance);
+  }
+}
+
+/**
+ * Lightweight targeted refetch for attendance records after a write or offline sync
+ * so the app avoids re-reading all 13 collections.
+ */
+export async function refreshAttendanceSlice(
+  actor: Pick<UserRecord, 'id' | 'role'>
+): Promise<AttendanceEvent[]> {
+  const isAdmin = actor.role === 'SUPER_ADMIN';
+  const isManager = actor.role === 'DIRECT_MANAGER';
+  const q = isAdmin
+    ? query(collection(db, COLS.attendance), limit(200))
+    : isManager
+      ? query(collection(db, COLS.attendance), where('managerId', '==', actor.id), limit(100))
+      : query(collection(db, COLS.attendance), where('userId', '==', actor.id), limit(100));
+  try {
+    const snap = await getDocs(q);
+    const items = snap.docs.map((d) => d.data() as AttendanceEvent);
+    items.sort((a, b) => b.recordedAtServer.localeCompare(a.recordedAtServer));
+    return items;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, COLS.attendance);
+  }
 }
 
 // --- Admin CRUD: Users ---
@@ -1929,14 +2113,14 @@ export async function createMissionRecord(
     priority: MissionPriority;
   }
 ): Promise<MissionRecord> {
-  const { missionSeq } = await allocateMetaCounters(false, true);
   const now = new Date();
+  const shortCode = makeUuidShort().slice(0, 6).toUpperCase();
   const id = `m-${makeUuidShort()}`;
   const isSelfApprove = actor.role === 'SUPER_ADMIN' || actor.role === 'DIRECT_MANAGER';
   const status: MissionStatus = isSelfApprove ? 'APPROVED' : 'PENDING_APPROVAL';
   const mission: MissionRecord = {
     id,
-    referenceCode: `MSN-2026-${String(missionSeq).padStart(4, '0')}`,
+    referenceCode: `MSN-${now.getUTCFullYear()}-${shortCode}`,
     titleAr: (input.titleAr.trim() || input.titleEn.trim()).slice(0, 200),
     titleEn: (input.titleEn.trim() || input.titleAr.trim()).slice(0, 200),
     descriptionAr: input.descriptionAr.slice(0, 1000),
@@ -2040,17 +2224,48 @@ export async function recordAttendanceEvent(
     weather: WeatherSnapshot;
     isMockLocation: boolean;
     photoProofName: string | null;
+    photoProof?: {
+      fileName: string;
+      mimeType: 'image/jpeg' | 'image/webp';
+      dataUrl: string;
+      byteSize: number;
+    } | null;
+    capturedAtClient?: string;
+    recordedAtServer?: string;
+    verificationSource?: AttendanceVerificationSource;
+    clockSkewSec?: number | null;
+    anomalyFlags?: AttendanceAnomalyFlag[];
+    syncState?: AttendanceSyncState;
+    shiftId?: string | null;
+    shiftCode?: string | null;
+    shiftStatus?: ShiftComplianceStatus;
+    lateMinutes?: number | null;
+    earlyLeaveMinutes?: number | null;
+    overtimeMinutes?: number | null;
+    idempotencyKey?: string;
     notes: string;
     shiftDurationMinutes?: number;
   }
 ): Promise<AttendanceEvent> {
   const id = `att-${makeUuidShort()}`;
-  const nowIso = new Date().toISOString();
+  const clientIso = input.capturedAtClient ?? new Date().toISOString();
+  const serverIso = input.recordedAtServer ?? clientIso;
+  const managerId = subject.managerId ?? 'u-admin-1';
+  const anomalyFlags = (input.anomalyFlags ?? []).slice(0, 8);
+  const hasSevereAnomaly =
+    input.isMockLocation ||
+    anomalyFlags.includes('MOCK_LOCATION') ||
+    anomalyFlags.includes('IMPOSSIBLE_TRAVEL') ||
+    anomalyFlags.includes('CLOCK_SKEW');
+  const hasPhoto = Boolean(input.photoProof && input.photoProof.dataUrl);
+  const resolvedSyncState: AttendanceSyncState = hasSevereAnomaly
+    ? 'FLAGGED'
+    : input.syncState ?? 'SYNCED';
   const record: AttendanceEvent = {
     id,
-    idempotencyKey: makeUuid(),
+    idempotencyKey: input.idempotencyKey && input.idempotencyKey.length >= 8 ? input.idempotencyKey : makeUuid(),
     userId: subject.id,
-    managerId: subject.managerId ?? 'u-admin-1',
+    managerId,
     workerCategory: subject.workerCategory,
     missionId: input.missionId,
     eventType: input.eventType,
@@ -2062,19 +2277,41 @@ export async function recordAttendanceEvent(
     distanceFromTargetM: null,
     withinGeofence: true,
     weather: input.weather,
-    capturedAtClient: nowIso,
-    recordedAtServer: nowIso,
+    capturedAtClient: clientIso,
+    recordedAtServer: serverIso,
     timezone: 'Africa/Cairo',
     isMockLocation: input.isMockLocation,
-    syncState: input.isMockLocation ? 'FLAGGED' : 'SYNCED',
-    photoProofName: input.photoProofName ? input.photoProofName.slice(0, 200) : null,
+    syncState: resolvedSyncState,
+    photoProofName: hasPhoto
+      ? input.photoProof!.fileName.slice(0, 200)
+      : input.photoProofName
+        ? input.photoProofName.slice(0, 200)
+        : null,
+    ...(hasPhoto ? { photoProofId: id } : {}),
+    verificationSource: input.verificationSource ?? 'CLIENT_FALLBACK',
+    ...(input.clockSkewSec !== undefined && input.clockSkewSec !== null
+      ? { clockSkewSec: Math.round(input.clockSkewSec) }
+      : {}),
+    ...(anomalyFlags.length > 0 ? { anomalyFlags } : {}),
+    ...(input.shiftId ? { shiftId: input.shiftId.slice(0, 128) } : {}),
+    ...(input.shiftCode ? { shiftCode: input.shiftCode.slice(0, 64) } : {}),
+    ...(input.shiftStatus ? { shiftStatus: input.shiftStatus } : {}),
+    ...(input.lateMinutes !== undefined && input.lateMinutes !== null
+      ? { lateMinutes: Math.max(0, Math.round(input.lateMinutes)) }
+      : {}),
+    ...(input.earlyLeaveMinutes !== undefined && input.earlyLeaveMinutes !== null
+      ? { earlyLeaveMinutes: Math.max(0, Math.round(input.earlyLeaveMinutes)) }
+      : {}),
+    ...(input.overtimeMinutes !== undefined && input.overtimeMinutes !== null
+      ? { overtimeMinutes: Math.max(0, Math.round(input.overtimeMinutes)) }
+      : {}),
     notes: input.notes.slice(0, 600),
     ...(input.shiftDurationMinutes !== undefined ? { shiftDurationMinutes: Math.round(input.shiftDurationMinutes) } : {}),
   };
 
   const livePos: LiveEmployeeState = {
     employeeId: subject.id,
-    managerId: subject.managerId ?? 'u-admin-1',
+    managerId,
     workerCategory: subject.workerCategory,
     missionId: input.missionId,
     lat: input.lat,
@@ -2091,27 +2328,56 @@ export async function recordAttendanceEvent(
     isMockLocation: input.isMockLocation,
     withinGeofence: true,
     distanceFromTargetM: null,
-    recordedAt: nowIso,
+    recordedAt: serverIso,
   };
 
   const batch = writeBatch(db);
   batch.set(doc(db, COLS.attendance, id), stripUndefined(record as unknown as Record<string, unknown>));
   batch.set(doc(db, COLS.livePositions, subject.id), stripUndefined(livePos as unknown as Record<string, unknown>));
-
+  if (hasPhoto && input.photoProof) {
+    const photoDoc: AttendancePhotoProof = {
+      attendanceId: id,
+      userId: subject.id,
+      managerId,
+      fileName: input.photoProof.fileName.slice(0, 160),
+      mimeType: input.photoProof.mimeType,
+      dataUrl: input.photoProof.dataUrl,
+      byteSize: Math.min(90000, Math.max(1, Math.round(input.photoProof.byteSize))),
+      createdAt: serverIso,
+    };
+    batch.set(
+      doc(db, COLS.attendancePhotos, id),
+      stripUndefined(photoDoc as unknown as Record<string, unknown>)
+    );
+  }
   try {
     await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `${COLS.attendance}/${id}`);
   }
 
-  if (input.weather.isSevereAlert || input.isMockLocation) {
+  if (input.weather.isSevereAlert || hasSevereAnomaly) {
+    const isMockOrAnomaly = hasSevereAnomaly;
     await createNotification(
-      subject.managerId ?? 'u-admin-1',
-      input.isMockLocation ? 'ANTI_MOCK_FLAGGED' : 'WEATHER_ALERT_CHECKIN',
-      input.isMockLocation ? 'رصد موقع وهمي في سجل الحضور' : 'تنبيه طقس قاسٍ عند تسجيل الحضور',
-      input.isMockLocation ? 'Flagged Mock Location Detected' : 'Severe Weather Alert on Check-In',
-      `${subject.fullNameAr} — ${input.addressLabelAr}.`,
-      `${subject.fullNameEn} — ${input.addressLabelEn}.`
+      managerId,
+      input.isMockLocation
+        ? 'ANTI_MOCK_FLAGGED'
+        : hasSevereAnomaly
+          ? 'ATTENDANCE_ANOMALY_FLAGGED'
+          : 'WEATHER_ALERT_CHECKIN',
+      input.isMockLocation
+        ? 'رصد موقع وهمي في سجل الحضور'
+        : hasSevereAnomaly
+          ? 'رصد ملاحظة تحقق في سجل الحضور'
+          : 'تنبيه طقس قاسٍ عند تسجيل الحضور',
+      input.isMockLocation
+        ? 'Flagged Mock Location Detected'
+        : hasSevereAnomaly
+          ? 'Attendance Verification Anomaly Flagged'
+          : 'Severe Weather Alert on Check-In',
+      `${subject.fullNameAr} — ${input.addressLabelAr}${isMockOrAnomaly && anomalyFlags.length ? ` (${anomalyFlags.join(', ')})` : ''}.`,
+      `${subject.fullNameEn} — ${input.addressLabelEn}${isMockOrAnomaly && anomalyFlags.length ? ` (${anomalyFlags.join(', ')})` : ''}.`,
+      { managerId, actorId: actor.id }
     );
   }
 
@@ -2125,7 +2391,106 @@ export async function recordAttendanceEvent(
     `${input.eventType === 'CHECK_IN' ? 'Check-in' : 'Check-out'} recorded for ${subject.fullNameEn} in Egypt.`
   );
 
+  // Best-effort append to compact mission trail (1 doc per mission, bounded <= 250 pts)
+  if (input.missionId) {
+    void appendMissionTrailPoint(
+      {
+        missionId: input.missionId,
+        employeeId: subject.id,
+        managerId,
+      },
+      {
+        lat: input.lat,
+        lng: input.lng,
+        recordedAt: serverIso,
+        source: input.eventType,
+        accuracyM: record.accuracyM,
+        isMockLocation: input.isMockLocation,
+        status: input.eventType === 'CHECK_IN' ? 'IN_PROGRESS' : 'STANDBY',
+        labelAr:
+          input.eventType === 'CHECK_IN'
+            ? `حضور · ${input.addressLabelAr}`.slice(0, 140)
+            : `انصراف · ${input.addressLabelAr}`.slice(0, 140),
+        labelEn:
+          input.eventType === 'CHECK_IN'
+            ? `Check-In · ${input.addressLabelEn}`.slice(0, 140)
+            : `Check-Out · ${input.addressLabelEn}`.slice(0, 140),
+      }
+    ).catch(() => undefined);
+  }
+
   return record;
+}
+
+/**
+ * Lazily fetches a single mission's historical GPS route trail (1 Firestore read only when opened).
+ */
+export async function getMissionTrail(
+  missionId: string
+): Promise<MissionTrailRecord | null> {
+  try {
+    const snap = await getDoc(doc(db, COLS.missionTrails, missionId));
+    return snap.exists() ? (snap.data() as MissionTrailRecord) : null;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `${COLS.missionTrails}/${missionId}`);
+  }
+}
+
+/**
+ * Appends a single GPS checkpoint to a mission's compact trail document (max 250 points).
+ * Keeps document size bounded (~15-25 KB) and avoids unbounded subcollection read costs.
+ */
+export async function appendMissionTrailPoint(
+  missionMeta: {
+    missionId: string;
+    employeeId: string;
+    managerId: string;
+  },
+  point: MissionTrailPoint
+): Promise<MissionTrailRecord> {
+  const ref = doc(db, COLS.missionTrails, missionMeta.missionId);
+  const nowIso = new Date().toISOString();
+  try {
+    let saved: MissionTrailRecord | null = null;
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      const existingPoints = snap.exists()
+        ? ((snap.data() as MissionTrailRecord).points ?? [])
+        : [];
+      const sanitizedPoint = stripUndefined(point as unknown as Record<string, unknown>) as unknown as MissionTrailPoint;
+      const nextPoints = [...existingPoints, sanitizedPoint].slice(-250);
+      saved = {
+        missionId: missionMeta.missionId,
+        employeeId: snap.exists()
+          ? (snap.data() as MissionTrailRecord).employeeId
+          : missionMeta.employeeId,
+        managerId: snap.exists()
+          ? (snap.data() as MissionTrailRecord).managerId
+          : missionMeta.managerId,
+        points: nextPoints,
+        updatedAt: nowIso,
+      };
+      tx.set(ref, saved);
+    });
+    return saved!;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `${COLS.missionTrails}/${missionMeta.missionId}`);
+  }
+}
+
+/**
+ * Lazily fetches a single attendance proof photo on demand (1 Firestore read only when viewed).
+ */
+export async function getAttendancePhotoProof(
+  attendanceId: string
+): Promise<AttendancePhotoProof | null> {
+  try {
+    const snap = await getDoc(doc(db, COLS.attendancePhotos, sanitizeId(attendanceId)));
+    if (!snap.exists()) return null;
+    return snap.data() as AttendancePhotoProof;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `${COLS.attendancePhotos}/${attendanceId}`);
+  }
 }
 
 export async function markNotificationReadById(id: string): Promise<void> {

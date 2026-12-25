@@ -12,7 +12,11 @@ import type {
   WorkerCategoryPolicy,
 } from '../types';
 import { PRIORITY_LABELS, STATUS_LABELS, formatDateTime, t } from '../i18n';
-import { createMissionRecord, transitionMission } from '../firestoreRepo';
+import {
+  appendMissionTrailPoint,
+  createMissionRecord,
+  transitionMission,
+} from '../firestoreRepo';
 import {
   DEFAULT_CAIRO_COORDS,
   EGYPT_BOUNDS,
@@ -59,6 +63,8 @@ export function MissionsView({
   );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
+  const [transitionNote, setTransitionNote] = useState('');
+  const [transitioningId, setTransitioningId] = useState<string | null>(null);
 
   // Build available registered branches (prefer Firestore branches; fall back to presets if none seeded yet)
   const registeredBranches = useMemo<BranchRecord[]>(() => {
@@ -346,18 +352,73 @@ export function MissionsView({
   const handleTransition = async (missionId: string, toStatus: MissionStatus) => {
     setErrorMsg(null);
     const mission = missions.find((m) => m.id === missionId);
-    if (!mission) return;
+    if (!mission || transitioningId) return;
+    setTransitioningId(missionId);
     try {
-      await transitionMission(
-        authUid,
-        actor,
-        mission,
-        toStatus,
-        `Updated via web console by ${actor.employeeCode}`
-      );
+      const noteText = transitionNote.trim();
+      const reason =
+        noteText ||
+        (toStatus === 'COMPLETED' && mission.employeeId === actor.id && !canApprove
+          ? `Ended directly by assigned employee (${actor.employeeCode})`
+          : `Updated via web console by ${actor.employeeCode}`);
+
+      await transitionMission(authUid, actor, mission, toStatus, reason);
+      setTransitionNote('');
+
+      // Best-effort GPS checkpoint on lifecycle milestones for Route Playback timeline
+      if (['EN_ROUTE', 'ARRIVED', 'IN_PROGRESS', 'COMPLETED'].includes(toStatus)) {
+        const recordPoint = async () => {
+          let lat = mission.destinationLat;
+          let lng = mission.destinationLng;
+          let accuracyM = 25;
+          let speedMps = 0;
+          let bearingDeg = 0;
+          if (navigator.geolocation) {
+            await new Promise<void>((resolve) => {
+              navigator.geolocation.getCurrentPosition(
+                (pos) => {
+                  if (isInsideEgypt(pos.coords.latitude, pos.coords.longitude)) {
+                    lat = pos.coords.latitude;
+                    lng = pos.coords.longitude;
+                    accuracyM = Math.round(pos.coords.accuracy || 15);
+                    speedMps = pos.coords.speed ?? 0;
+                    bearingDeg = pos.coords.heading ?? 0;
+                  }
+                  resolve();
+                },
+                () => resolve(),
+                { enableHighAccuracy: false, timeout: 3500, maximumAge: 15000 }
+              );
+            });
+          }
+          await appendMissionTrailPoint(
+            {
+              missionId: mission.id,
+              employeeId: mission.employeeId,
+              managerId: mission.managerId,
+            },
+            {
+              lat,
+              lng,
+              recordedAt: new Date().toISOString(),
+              source: 'STATUS_CHANGE',
+              accuracyM,
+              speedMps,
+              bearingDeg,
+              status: toStatus,
+              labelAr: `${STATUS_LABELS[toStatus].ar}${noteText ? ` · ${noteText}` : ''}`.slice(0, 140),
+              labelEn: `${STATUS_LABELS[toStatus].en}${noteText ? ` · ${noteText}` : ''}`.slice(0, 140),
+            }
+          );
+        };
+        void recordPoint().catch(() => undefined);
+      }
+
       await onRefresh();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Transition rejected.');
+    } finally {
+      setTransitioningId(null);
     }
   };
 
@@ -438,25 +499,40 @@ export function MissionsView({
   const getNextActions = (
     m: MissionRecord
   ): Array<{ label: string; to: MissionStatus; primary?: boolean }> => {
+    const isOwner = m.employeeId === actor.id;
+    const isTerminal =
+      m.status === 'COMPLETED' || m.status === 'CANCELLED' || m.status === 'REJECTED';
+    if (isTerminal) return [];
+
+    const actions: Array<{ label: string; to: MissionStatus; primary?: boolean }> = [];
+
     if (m.status === 'PENDING_APPROVAL' && canApprove) {
-      return [
-        { label: copy.approve, to: 'APPROVED', primary: true },
-        { label: copy.reject, to: 'REJECTED' },
-      ];
+      actions.push({ label: copy.approve, to: 'APPROVED', primary: true });
+      actions.push({ label: copy.reject, to: 'REJECTED' });
+    } else if (m.status === 'APPROVED' && (isOwner || canApprove)) {
+      actions.push({ label: isAr ? 'بدء التحرك' : 'Start En Route', to: 'EN_ROUTE', primary: true });
+    } else if (m.status === 'EN_ROUTE' && (isOwner || canApprove)) {
+      actions.push({ label: isAr ? 'تسجيل الوصول' : 'Mark Arrived', to: 'ARRIVED', primary: true });
+    } else if (m.status === 'ARRIVED' && (isOwner || canApprove)) {
+      actions.push({ label: isAr ? 'بدء التنفيذ' : 'Start Work', to: 'IN_PROGRESS', primary: true });
+    } else if (m.status === 'IN_PROGRESS' && (isOwner || canApprove)) {
+      actions.push({ label: isAr ? 'إتمام المهمة' : 'Complete Mission', to: 'COMPLETED', primary: true });
     }
-    if (m.status === 'APPROVED') {
-      return [{ label: isAr ? 'بدء التحرك' : 'Start En Route', to: 'EN_ROUTE', primary: true }];
+
+    // Employees can always end/complete their own active mission directly without manager approval
+    if (
+      (isOwner || canApprove) &&
+      m.status !== 'IN_PROGRESS' &&
+      !actions.some((a) => a.to === 'COMPLETED')
+    ) {
+      actions.push({
+        label: isAr ? 'إنهاء المهمة الآن' : 'End Mission',
+        to: 'COMPLETED',
+        primary: actions.length === 0,
+      });
     }
-    if (m.status === 'EN_ROUTE') {
-      return [{ label: isAr ? 'تسجيل الوصول' : 'Mark Arrived', to: 'ARRIVED', primary: true }];
-    }
-    if (m.status === 'ARRIVED') {
-      return [{ label: isAr ? 'بدء التنفيذ' : 'Start Work', to: 'IN_PROGRESS', primary: true }];
-    }
-    if (m.status === 'IN_PROGRESS') {
-      return [{ label: isAr ? 'إتمام المهمة' : 'Complete Mission', to: 'COMPLETED', primary: true }];
-    }
-    return [];
+
+    return actions;
   };
 
   return (
@@ -596,22 +672,38 @@ export function MissionsView({
               </div>
 
               {getNextActions(selectedMission).length > 0 && (
-                <div className="flex flex-wrap gap-2">
-                  {getNextActions(selectedMission).map((act) => (
-                    <button
-                      key={act.to}
-                      type="button"
-                      onClick={() => handleTransition(selectedMission.id, act.to)}
-                      className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 py-2 text-xs font-medium transition-colors ${
-                        act.primary
-                          ? 'bg-[#0F4C81] text-white hover:bg-[#0B3A63]'
-                          : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
-                      }`}
-                    >
-                      {act.primary && <Check className="h-3.5 w-3.5" />}
-                      {act.label}
-                    </button>
-                  ))}
+                <div className="space-y-2.5">
+                  <input
+                    type="text"
+                    value={transitionNote}
+                    onChange={(e) => setTransitionNote(e.target.value)}
+                    placeholder={
+                      isAr
+                        ? 'ملاحظة اختيارية عند تحديث أو إنهاء المهمة...'
+                        : 'Optional note when updating or ending mission...'
+                    }
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#0F4C81] focus:outline-none"
+                  />
+                  <div className="flex flex-wrap gap-2">
+                    {getNextActions(selectedMission).map((act) => (
+                      <button
+                        key={act.to}
+                        type="button"
+                        disabled={transitioningId === selectedMission.id}
+                        onClick={() => handleTransition(selectedMission.id, act.to)}
+                        className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 py-2 text-xs font-medium transition-colors disabled:opacity-50 ${
+                          act.primary
+                            ? 'bg-[#0F4C81] text-white hover:bg-[#0B3A63]'
+                            : act.to === 'COMPLETED'
+                              ? 'border border-emerald-300 bg-emerald-50 text-[#15803D] hover:bg-emerald-100'
+                              : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        {(act.primary || act.to === 'COMPLETED') && <Check className="h-3.5 w-3.5" />}
+                        {act.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               )}
 
