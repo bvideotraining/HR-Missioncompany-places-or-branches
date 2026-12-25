@@ -4,6 +4,7 @@ import {
   Briefcase,
   ClipboardList,
   Code2,
+  Info,
   Languages,
   LayoutDashboard,
   LogOut,
@@ -67,6 +68,7 @@ import { AdminSectionView } from './components/AdminSectionView';
 import { AuditSecurityView } from './components/AuditSecurityView';
 import { BlueprintApiView } from './components/BlueprintApiView';
 import { UserSettingsView } from './components/UserSettingsView';
+import { AboutView } from './components/AboutView';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 
@@ -554,6 +556,7 @@ export default function App() {
       { id: 'audit', label: copy.navAudit, icon: ShieldCheck, badge: unreadCount },
       { id: 'blueprint', label: copy.navBlueprint, icon: Code2 },
       { id: 'settings', label: copy.navSettings, icon: SlidersHorizontal },
+      { id: 'about', label: copy.navAbout, icon: Info },
     ];
     if (!actor || actor.status !== 'ACTIVE') return all;
     return all.filter((item) => canAccessNavView(item.id, actor, effectivePerms));
@@ -802,7 +805,7 @@ export default function App() {
 
         <main className="mx-auto w-full max-w-[1440px] flex-1 space-y-5 p-5">
           {/* Flat single-row KPI strip (only on operational sub-views; dashboard renders its own analytics) */}
-          {activeView !== 'blueprint' && activeView !== 'dashboard' && activeView !== 'settings' && (
+          {activeView !== 'blueprint' && activeView !== 'dashboard' && activeView !== 'settings' && activeView !== 'about' && (
             <div className="grid grid-cols-2 divide-x divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white rtl:divide-x-reverse lg:grid-cols-4">
               <div className="px-5 py-3.5">
                 <div className="text-xs text-slate-500">{copy.activeFieldStaff}</div>
@@ -910,10 +913,15 @@ export default function App() {
               {activeView === 'missionsRegistered' && (
                 <MissionsRegisteredView
                   locale={locale}
+                  authUid={firebaseUser.uid}
+                  actor={actor}
                   missions={data.missions}
                   users={data.users}
                   categories={categories}
                   livePositions={data.livePositions}
+                  onMissionsUpdated={(nextMissions) =>
+                    setData((prev) => (prev ? { ...prev, missions: nextMissions } : prev))
+                  }
                 />
               )}
 
@@ -982,6 +990,14 @@ export default function App() {
                   roles={data.roles}
                   onToggleLocale={handleToggleLocale}
                   onNavigate={(view) => setActiveView(view)}
+                />
+              )}
+
+              {activeView === 'about' && (
+                <AboutView
+                  locale={locale}
+                  authUid={firebaseUser.uid}
+                  actor={actor}
                 />
               )}
             </>

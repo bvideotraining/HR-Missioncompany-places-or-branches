@@ -40,7 +40,13 @@ import {
   DEFAULT_APP_BRANDING,
   normalizeBranding,
 } from './branding';
+import {
+  ABOUT_EMAIL_REGEX,
+  DEFAULT_APP_ABOUT,
+  normalizeAbout,
+} from './about';
 import type {
+  AppAboutConfig,
   AppBrandingConfig,
   AppLocale,
   AttendanceAnomalyFlag,
@@ -2208,6 +2214,188 @@ export async function transitionMission(
   return updated;
 }
 
+export interface BulkMissionPatch {
+  status?: MissionStatus;
+  priority?: MissionPriority;
+  geofenceRadiusM?: number;
+  employeeId?: string;
+  managerId?: string;
+  reason?: string;
+}
+
+/**
+ * Updates multiple missions in Firestore writeBatch chunks (<= 400 writes per batch)
+ * and appends a single consolidated audit log entry to conserve free-tier quota.
+ */
+export async function bulkUpdateMissions(
+  authUid: string,
+  actor: UserRecord,
+  missions: MissionRecord[],
+  patch: BulkMissionPatch
+): Promise<{ updated: MissionRecord[]; skippedCount: number }> {
+  const isAdmin = actor.role === 'SUPER_ADMIN';
+  const isManager = actor.role === 'DIRECT_MANAGER';
+  if (!isAdmin && !isManager) {
+    throw new Error('Only Super Admin or Direct Manager can bulk edit missions.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const updated: MissionRecord[] = [];
+  let skippedCount = 0;
+
+  for (const mission of missions) {
+    const isTerminal =
+      mission.status === 'COMPLETED' ||
+      mission.status === 'CANCELLED' ||
+      mission.status === 'REJECTED';
+
+    // Match firestore.rules invariants before issuing the batch
+    if (!isAdmin) {
+      if (isTerminal || mission.managerId !== actor.id) {
+        skippedCount++;
+        continue;
+      }
+    }
+
+    const nextStatus = patch.status ?? mission.status;
+    const statusChanged = nextStatus !== mission.status;
+    const nextGeofence =
+      typeof patch.geofenceRadiusM === 'number' && Number.isFinite(patch.geofenceRadiusM)
+        ? Math.max(25, Math.min(5000, Math.round(patch.geofenceRadiusM)))
+        : mission.geofenceRadiusM;
+
+    const nextMission: MissionRecord = {
+      ...mission,
+      status: nextStatus,
+      priority: patch.priority ?? mission.priority,
+      geofenceRadiusM: nextGeofence,
+      employeeId: isAdmin && patch.employeeId ? patch.employeeId : mission.employeeId,
+      managerId: isAdmin && patch.managerId ? patch.managerId : mission.managerId,
+      startedAt:
+        mission.startedAt ??
+        (statusChanged && (nextStatus === 'EN_ROUTE' || nextStatus === 'IN_PROGRESS')
+          ? nowIso
+          : null),
+      completedAt:
+        statusChanged && nextStatus === 'COMPLETED' ? nowIso : mission.completedAt,
+      history: statusChanged
+        ? [
+            ...mission.history.slice(-49),
+            {
+              fromStatus: mission.status,
+              toStatus: nextStatus,
+              changedBy: actor.id,
+              reason: (
+                patch.reason?.trim() ||
+                `Bulk updated by ${actor.employeeCode}`
+              ).slice(0, 200),
+              createdAt: nowIso,
+            },
+          ]
+        : mission.history,
+    };
+
+    updated.push(nextMission);
+  }
+
+  if (updated.length === 0) {
+    return { updated: [], skippedCount };
+  }
+
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < updated.length; i += CHUNK_SIZE) {
+    const chunk = updated.slice(i, i + CHUNK_SIZE);
+    const batch = writeBatch(db);
+    for (const item of chunk) {
+      batch.set(
+        doc(db, COLS.missions, item.id),
+        stripUndefined(item as unknown as Record<string, unknown>)
+      );
+    }
+    try {
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, COLS.missions);
+    }
+  }
+
+  const changedFields: string[] = [];
+  if (patch.status) changedFields.push(`status=${patch.status}`);
+  if (patch.priority) changedFields.push(`priority=${patch.priority}`);
+  if (typeof patch.geofenceRadiusM === 'number') {
+    changedFields.push(`geofence=${Math.round(patch.geofenceRadiusM)}m`);
+  }
+  if (isAdmin && patch.employeeId) changedFields.push(`assignee=${patch.employeeId}`);
+
+  const fieldsSummary = changedFields.join(', ') || 'fields';
+  await appendAuditLog(
+    authUid,
+    actor,
+    'MISSIONS_BULK_UPDATED',
+    'missions',
+    `bulk-${updated.length}`,
+    `تعديل جماعي لـ ${updated.length} مهمة (${fieldsSummary}).`,
+    `Bulk updated ${updated.length} mission(s) (${fieldsSummary}).`
+  );
+
+  return { updated, skippedCount };
+}
+
+/**
+ * Deletes multiple missions and their associated route trail docs in writeBatch chunks.
+ * SUPER_ADMIN only (enforced by firestore.rules).
+ */
+export async function bulkDeleteMissions(
+  authUid: string,
+  actor: UserRecord,
+  missions: MissionRecord[]
+): Promise<{ deletedIds: string[] }> {
+  if (actor.role !== 'SUPER_ADMIN') {
+    throw new Error('Only Super Admin can delete missions.');
+  }
+  if (missions.length === 0) {
+    return { deletedIds: [] };
+  }
+
+  // 2 deletes per mission (mission + optional trail doc) => 200 missions = 400 ops (< 500 batch limit)
+  const CHUNK_SIZE = 200;
+  const deletedIds: string[] = [];
+  for (let i = 0; i < missions.length; i += CHUNK_SIZE) {
+    const chunk = missions.slice(i, i + CHUNK_SIZE);
+    const batch = writeBatch(db);
+    for (const mission of chunk) {
+      batch.delete(doc(db, COLS.missions, mission.id));
+      batch.delete(doc(db, COLS.missionTrails, mission.id));
+    }
+    try {
+      await batch.commit();
+      for (const mission of chunk) {
+        deletedIds.push(mission.id);
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, COLS.missions);
+    }
+  }
+
+  const previewRefs = missions
+    .slice(0, 5)
+    .map((m) => m.referenceCode)
+    .join(', ');
+  const suffix = missions.length > 5 ? ` +${missions.length - 5}` : '';
+
+  await appendAuditLog(
+    authUid,
+    actor,
+    'MISSIONS_BULK_DELETED',
+    'missions',
+    `bulk-${deletedIds.length}`,
+    `حذف جماعي لـ ${deletedIds.length} مهمة (${previewRefs}${suffix}).`,
+    `Bulk deleted ${deletedIds.length} mission(s) (${previewRefs}${suffix}).`
+  );
+
+  return { deletedIds };
+}
+
 // --- Attendance (Egypt) ---
 export async function recordAttendanceEvent(
   authUid: string,
@@ -3136,4 +3324,66 @@ export async function adminSaveAppBranding(
   return normalizeBranding(payload as Partial<AppBrandingConfig>);
 }
 
+export async function getAppAbout(): Promise<AppAboutConfig> {
+  try {
+    const snap = await getDoc(doc(db, COLS.publicStatus, 'about'));
+    if (!snap.exists()) return { ...DEFAULT_APP_ABOUT };
+    return normalizeAbout(snap.data() as Partial<AppAboutConfig>);
+  } catch {
+    return { ...DEFAULT_APP_ABOUT };
+  }
+}
 
+export async function adminSaveAppAbout(
+  authUid: string,
+  actor: UserRecord,
+  input: Omit<AppAboutConfig, 'updatedAt'>
+): Promise<AppAboutConfig> {
+  if (actor.role !== 'SUPER_ADMIN') {
+    throw new Error('Only Super Admin can update About information.');
+  }
+
+  const appName = input.appName.trim();
+  const appVersion = input.appVersion.trim();
+  const ownerName = input.ownerName.trim();
+  const email = input.email.trim();
+
+  if (appName.length < 1 || appName.length > 80) {
+    throw new Error('App name must be between 1 and 80 characters.');
+  }
+  if (appVersion.length < 1 || appVersion.length > 32) {
+    throw new Error('App version must be between 1 and 32 characters.');
+  }
+  if (ownerName.length < 1 || ownerName.length > 120) {
+    throw new Error('Owner name must be between 1 and 120 characters.');
+  }
+  if (email.length < 5 || email.length > 160 || !ABOUT_EMAIL_REGEX.test(email)) {
+    throw new Error('Please enter a valid email address.');
+  }
+
+  const payload = {
+    appName,
+    appVersion,
+    ownerName,
+    email,
+    updatedAt: new Date().toISOString(),
+  };
+
+  try {
+    await setDoc(doc(db, COLS.publicStatus, 'about'), payload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `${COLS.publicStatus}/about`);
+  }
+
+  await appendAuditLog(
+    authUid,
+    actor,
+    'APP_ABOUT_UPDATED',
+    'about',
+    'about',
+    `تحديث معلومات حول التطبيق: ${payload.appName} (${payload.appVersion}) - ${payload.ownerName}.`,
+    `Updated app about info: ${payload.appName} (${payload.appVersion}) - ${payload.ownerName}.`
+  );
+
+  return normalizeAbout(payload);
+}

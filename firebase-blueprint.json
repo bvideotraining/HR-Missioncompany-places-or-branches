@@ -44,6 +44,19 @@
       },
       "required": ["appNameEn", "appNameAr", "sloganEn", "sloganAr", "primaryColor", "primaryHoverColor", "accentSoftColor", "canvasColor", "updatedAt"]
     },
+    "AppAbout": {
+      "title": "Application About Info",
+      "description": "Application metadata (app name, version, owner name, contact email) stored at /fm_public/about; readable by signed-in users and editable by SUPER_ADMIN only.",
+      "type": "object",
+      "properties": {
+        "appName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "appVersion": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "ownerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "minLength": 5, "maxLength": 160 },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 40 }
+      },
+      "required": ["appName", "appVersion", "ownerName", "email", "updatedAt"]
+    },
     "UsernameMapping": {
       "title": "Username Login Handle Mapping",
       "description": "Maps normalized username to non-PII internal Firebase Auth handle and userId.",
@@ -409,7 +422,7 @@
   "firestore": {
     "/fm_public/{docId}": {
       "schema": { "$ref": "#/entities/PublicStatus" },
-      "description": "Public initialization status flag (docId=status) and app branding/theme config (docId=branding); no PII."
+      "description": "Public initialization status flag (docId=status), app branding/theme config (docId=branding), and authenticated-read app about metadata (docId=about, SUPER_ADMIN write only)."
     },
     "/fm_usernames/{username}": {
       "schema": { "$ref": "#/entities/UsernameMapping" },

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { GoogleGenAI } from '@google/genai';
 import { WebSocket, WebSocketServer } from 'ws';
 import { createServer as createViteServer } from 'vite';
 import type {
@@ -1247,6 +1248,113 @@ app.post('/v1/attendance/verify', async (req: Request, res: Response) => {
     anomalyFlags,
     weather,
   });
+});
+
+// Server-side Gemini client for concise Arabic -> English mission title translation (ZERO Firestore reads/writes)
+let sharedGeminiClient: GoogleGenAI | null = null;
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = String(process.env.GEMINI_API_KEY ?? '').trim();
+  if (!apiKey) return null;
+  if (!sharedGeminiClient) {
+    sharedGeminiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
+  return sharedGeminiClient;
+}
+
+const translationCache = new Map<string, { translated: string; expiresAt: number }>();
+const TRANSLATION_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+
+app.post('/v1/translate', async (req: Request, res: Response) => {
+  const authHeader = String(req.headers.authorization ?? '');
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!bearer) {
+    res.status(401).json({ error: 'Authentication token required.' });
+    return;
+  }
+  const verifiedUser = await verifyFirebaseIdToken(bearer);
+  if (!verifiedUser) {
+    res.status(401).json({ error: 'Invalid or expired authentication token.' });
+    return;
+  }
+
+  if (!checkRateLimit(`translate:${verifiedUser.uid}`, 40, 60_000)) {
+    res.status(429).json({ error: 'Too many translation requests. Please wait a moment.' });
+    return;
+  }
+
+  const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+  const sourceLang = req.body?.sourceLang === 'en' ? 'en' : 'ar';
+  const targetLang = req.body?.targetLang === 'ar' ? 'ar' : 'en';
+
+  if (!rawText) {
+    res.status(400).json({ error: 'Text to translate is required.' });
+    return;
+  }
+  if (rawText.length > 200) {
+    res.status(400).json({ error: 'Text must be 200 characters or fewer.' });
+    return;
+  }
+  if (sourceLang === targetLang) {
+    res.json({ translatedText: rawText, cached: true });
+    return;
+  }
+
+  const cacheKey = `${sourceLang}->${targetLang}:${rawText.toLowerCase()}`;
+  const cached = translationCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    res.json({ translatedText: cached.translated, cached: true });
+    return;
+  }
+
+  const ai = getGeminiClient();
+  if (!ai) {
+    res.status(503).json({
+      error: 'Translation service is unavailable because GEMINI_API_KEY is not configured.',
+    });
+    return;
+  }
+
+  try {
+    const sourceName = sourceLang === 'ar' ? 'Arabic' : 'English';
+    const targetName = targetLang === 'ar' ? 'Arabic' : 'English';
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      input: rawText,
+      system_instruction:
+        `You are a concise translator for a field operations and missions app. ` +
+        `Translate the user's short mission title from ${sourceName} to natural, professional ${targetName}. ` +
+        `Output ONLY the translated title with no quotes, explanations, markdown, or extra punctuation.`,
+      generation_config: { thinking_level: 'minimal' },
+      store: false,
+    });
+
+    const translated = String(interaction.output_text ?? '')
+      .trim()
+      .replace(/^["'«»“”]+|["'«»“”]+$/g, '')
+      .trim();
+
+    if (!translated) {
+      res.status(502).json({ error: 'Translation returned an empty response.' });
+      return;
+    }
+
+    if (translationCache.size > 500) {
+      const oldestKey = translationCache.keys().next().value;
+      if (oldestKey) translationCache.delete(oldestKey);
+    }
+    translationCache.set(cacheKey, {
+      translated,
+      expiresAt: Date.now() + TRANSLATION_CACHE_TTL_MS,
+    });
+
+    res.json({ translatedText: translated, cached: false });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Translation request failed.';
+    res.status(502).json({ error: msg });
+  }
 });
 
 // Egypt Geocoding Search & Reverse Lookup (Nominatim + Photon + local fallback)

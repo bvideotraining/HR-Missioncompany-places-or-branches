@@ -27,7 +27,8 @@ export type NavViewId =
   | 'admin'
   | 'audit'
   | 'blueprint'
-  | 'settings';
+  | 'settings'
+  | 'about';
 
 const BUILTIN_FALLBACK_PERMISSIONS: Record<string, PermissionCode[]> = {
   SUPER_ADMIN: [
@@ -130,14 +131,10 @@ export function hasPermission(
 
 export function canAccessAdminSection(
   user: UserRecord | null | undefined,
-  effectivePerms: Set<string>
+  _effectivePerms: Set<string>
 ): boolean {
   if (!user || user.status !== 'ACTIVE') return false;
-  return (
-    user.role === 'SUPER_ADMIN' ||
-    effectivePerms.has('USERS_MANAGE') ||
-    effectivePerms.has('ROLES_MANAGE')
-  );
+  return user.role === 'SUPER_ADMIN';
 }
 
 export function canAccessAuditSection(
@@ -150,16 +147,10 @@ export function canAccessAuditSection(
 
 export function canAccessTeamSection(
   user: UserRecord | null | undefined,
-  effectivePerms: Set<string>
+  _effectivePerms: Set<string>
 ): boolean {
   if (!user || user.status !== 'ACTIVE') return false;
-  return (
-    user.role === 'SUPER_ADMIN' ||
-    user.role === 'DIRECT_MANAGER' ||
-    effectivePerms.has('USERS_APPROVE') ||
-    effectivePerms.has('CATEGORIES_EDIT') ||
-    effectivePerms.has('DEVICES_REVOKE')
-  );
+  return user.role === 'SUPER_ADMIN';
 }
 
 export function canAccessNavView(
@@ -206,14 +197,15 @@ export function canAccessNavView(
         effectivePerms.has('ATTENDANCE_REVIEW_FLAGGED')
       );
     case 'team':
-      return canAccessTeamSection(user, effectivePerms);
+      return user.role === 'SUPER_ADMIN';
     case 'admin':
-      return canAccessAdminSection(user, effectivePerms);
+      return user.role === 'SUPER_ADMIN';
     case 'audit':
       return canAccessAuditSection(user, effectivePerms);
     case 'blueprint':
       return user.role === 'SUPER_ADMIN';
     case 'settings':
+    case 'about':
       return true;
     default:
       return false;

@@ -141,6 +141,14 @@ export interface AppBrandingConfig {
   updatedAt?: string;
 }
 
+export interface AppAboutConfig {
+  appName: string;
+  appVersion: string;
+  ownerName: string;
+  email: string;
+  updatedAt?: string;
+}
+
 export interface AuthStatus {
   needsAdminSetup: boolean;
   adminUsernameHint: string;

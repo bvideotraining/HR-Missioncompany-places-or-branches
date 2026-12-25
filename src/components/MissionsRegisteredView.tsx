@@ -1,14 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
   Crosshair,
   FileSpreadsheet,
   MapPin,
+  Pencil,
   RotateCcw,
   Search,
+  Trash2,
   X,
 } from 'lucide-react';
 import type {
@@ -23,14 +26,22 @@ import type {
 } from '../types';
 import { PRIORITY_LABELS, STATUS_LABELS, formatDateTime, t } from '../i18n';
 import { isInsideEgypt } from '../egyptGeo';
+import {
+  bulkDeleteMissions,
+  bulkUpdateMissions,
+  type BulkMissionPatch,
+} from '../firestoreRepo';
 import { exportMissionsRegisteredToXlsx } from '../exportMissionsXlsx';
 
 interface MissionsRegisteredViewProps {
   locale: AppLocale;
+  authUid: string;
+  actor: UserRecord;
   missions: MissionRecord[];
   users: UserRecord[];
   categories: WorkerCategoryPolicy[];
   livePositions: LiveEmployeeState[];
+  onMissionsUpdated?: (nextMissions: MissionRecord[]) => void;
 }
 
 type SortKey =
@@ -564,13 +575,20 @@ function MissionMapModal({
 
 export function MissionsRegisteredView({
   locale,
+  authUid,
+  actor,
   missions,
   users,
   categories,
   livePositions,
+  onMissionsUpdated,
 }: MissionsRegisteredViewProps) {
   const copy = t(locale);
   const isAr = locale === 'ar';
+  const isAdmin = actor.role === 'SUPER_ADMIN';
+  const canBulkEdit = isAdmin || actor.role === 'DIRECT_MANAGER';
+  const canBulkDelete = isAdmin;
+  const showSelection = canBulkEdit || canBulkDelete;
 
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | MissionStatus>('ALL');
@@ -584,6 +602,24 @@ export function MissionsRegisteredView({
   const [selectedMapMission, setSelectedMapMission] = useState<MissionRecord | null>(null);
   const [exportingXlsx, setExportingXlsx] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
+
+  // Bulk selection, edit, and delete state
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const selectAllRef = useRef<HTMLInputElement | null>(null);
+  const [bulkEditOpen, setBulkEditOpen] = useState(false);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkFeedback, setBulkFeedback] = useState<{
+    kind: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
+  const [bulkStatus, setBulkStatus] = useState<'' | MissionStatus>('');
+  const [bulkPriority, setBulkPriority] = useState<'' | MissionPriority>('');
+  const [bulkGeofenceEnabled, setBulkGeofenceEnabled] = useState(false);
+  const [bulkGeofenceValue, setBulkGeofenceValue] = useState<number>(150);
+  const [bulkAssigneeId, setBulkAssigneeId] = useState<string>('');
+  const [bulkReason, setBulkReason] = useState<string>('');
 
   const userMap = useMemo(() => new Map(users.map((u) => [u.id, u])), [users]);
   const catMap = useMemo(() => new Map(categories.map((c) => [c.code, c])), [categories]);
@@ -761,6 +797,196 @@ export function MissionsRegisteredView({
     locale,
   ]);
 
+  // Prune any selected IDs that no longer exist in missions
+  useEffect(() => {
+    const validIds = new Set(missions.map((m) => m.id));
+    setSelectedIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [missions]);
+
+  const selectedMissions = useMemo(
+    () => missions.filter((m) => selectedIds.has(m.id)),
+    [missions, selectedIds]
+  );
+
+  const visibleIds = useMemo(
+    () => filteredAndSortedRows.map((m) => m.id),
+    [filteredAndSortedRows]
+  );
+
+  const visibleSelectedCount = useMemo(
+    () => visibleIds.filter((id) => selectedIds.has(id)).length,
+    [visibleIds, selectedIds]
+  );
+
+  const allVisibleSelected =
+    visibleIds.length > 0 && visibleSelectedCount === visibleIds.length;
+  const someVisibleSelected =
+    visibleSelectedCount > 0 && visibleSelectedCount < visibleIds.length;
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someVisibleSelected;
+    }
+  }, [someVisibleSelected]);
+
+  const toggleSelectOne = (missionId: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(missionId)) {
+        next.delete(missionId);
+      } else {
+        next.add(missionId);
+      }
+      return next;
+    });
+  };
+
+  const toggleSelectAllVisible = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        for (const id of visibleIds) next.delete(id);
+      } else {
+        for (const id of visibleIds) next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const openBulkEditModal = () => {
+    setBulkStatus('');
+    setBulkPriority('');
+    setBulkGeofenceEnabled(false);
+    setBulkGeofenceValue(150);
+    setBulkAssigneeId('');
+    setBulkReason('');
+    setBulkFeedback(null);
+    setBulkEditOpen(true);
+  };
+
+  const terminalSelectedCount = useMemo(
+    () =>
+      selectedMissions.filter(
+        (m) =>
+          m.status === 'COMPLETED' ||
+          m.status === 'CANCELLED' ||
+          m.status === 'REJECTED'
+      ).length,
+    [selectedMissions]
+  );
+
+  const hasBulkPatchChanges =
+    bulkStatus !== '' ||
+    bulkPriority !== '' ||
+    bulkGeofenceEnabled ||
+    (isAdmin && bulkAssigneeId !== '');
+
+  const handleConfirmBulkEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!hasBulkPatchChanges || selectedMissions.length === 0 || bulkBusy) return;
+    setBulkBusy(true);
+    setBulkFeedback(null);
+    try {
+      const patch: BulkMissionPatch = {};
+      if (bulkStatus) patch.status = bulkStatus;
+      if (bulkPriority) patch.priority = bulkPriority;
+      if (bulkGeofenceEnabled) patch.geofenceRadiusM = bulkGeofenceValue;
+      if (isAdmin && bulkAssigneeId) {
+        patch.employeeId = bulkAssigneeId;
+        const emp = userMap.get(bulkAssigneeId);
+        if (emp?.managerId) {
+          patch.managerId = emp.managerId;
+        }
+      }
+      if (bulkReason.trim()) patch.reason = bulkReason.trim();
+
+      const { updated, skippedCount } = await bulkUpdateMissions(
+        authUid,
+        actor,
+        selectedMissions,
+        patch
+      );
+
+      if (updated.length > 0 && onMissionsUpdated) {
+        const updatedMap = new Map(updated.map((m) => [m.id, m]));
+        onMissionsUpdated(missions.map((m) => updatedMap.get(m.id) ?? m));
+      }
+
+      setBulkEditOpen(false);
+      setSelectedIds(new Set());
+      setBulkFeedback({
+        kind: updated.length > 0 ? 'success' : 'error',
+        message:
+          updated.length > 0
+            ? isAr
+              ? `تم تحديث ${updated.length} مهمة بنجاح${skippedCount > 0 ? ` (تم تخطي ${skippedCount} مهمة مكتملة أو خارج النطاق)` : ''}.`
+              : `Updated ${updated.length} mission(s)${skippedCount > 0 ? ` (${skippedCount} terminal or out-of-scope skipped)` : ''}.`
+            : isAr
+              ? 'لم يتم تحديث أي مهمة لأن السجلات المحددة مغلقة أو خارج نطاق صلاحيتك.'
+              : 'No missions were updated because the selected records are terminal or outside your scope.',
+      });
+    } catch (err) {
+      setBulkFeedback({
+        kind: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : isAr
+              ? 'تعذر تنفيذ التعديل الجماعي.'
+              : 'Bulk update failed.',
+      });
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleConfirmBulkDelete = async () => {
+    if (!canBulkDelete || selectedMissions.length === 0 || bulkBusy) return;
+    setBulkBusy(true);
+    setBulkFeedback(null);
+    try {
+      const { deletedIds } = await bulkDeleteMissions(authUid, actor, selectedMissions);
+      const deletedSet = new Set(deletedIds);
+      if (onMissionsUpdated) {
+        onMissionsUpdated(missions.filter((m) => !deletedSet.has(m.id)));
+      }
+      setBulkDeleteOpen(false);
+      setSelectedIds(new Set());
+      if (selectedMapMission && deletedSet.has(selectedMapMission.id)) {
+        setSelectedMapMission(null);
+      }
+      setBulkFeedback({
+        kind: 'success',
+        message: isAr
+          ? `تم حذف ${deletedIds.length} مهمة ومساراتها بنجاح.`
+          : `Deleted ${deletedIds.length} mission(s) and their route trails.`,
+      });
+    } catch (err) {
+      setBulkFeedback({
+        kind: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : isAr
+              ? 'تعذر حذف المهام المحددة.'
+              : 'Bulk delete failed.',
+      });
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
   const handleExportXlsx = async () => {
     if (filteredAndSortedRows.length === 0 || exportingXlsx) return;
     setExportError(null);
@@ -936,13 +1162,97 @@ export function MissionsRegisteredView({
         </div>
       )}
 
+      {bulkFeedback && (
+        <div
+          className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 text-xs font-medium ${
+            bulkFeedback.kind === 'success'
+              ? 'border-emerald-200 bg-emerald-50 text-[#15803D]'
+              : 'border-red-200 bg-red-50 text-[#B91C1C]'
+          }`}
+        >
+          <span>{bulkFeedback.message}</span>
+          <button
+            type="button"
+            onClick={() => setBulkFeedback(null)}
+            className="rounded p-0.5 opacity-70 hover:opacity-100"
+            aria-label={isAr ? 'إغلاق التنبيه' : 'Dismiss notice'}
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Contextual Bulk Action Bar */}
+      {showSelection && selectedMissions.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#0F4C81]/30 bg-[#EDF4FA] px-4 py-2.5 text-xs">
+          <div className="flex items-center gap-3">
+            <span className="font-semibold text-[#0F4C81] tabular-nums">
+              {isAr
+                ? `تم تحديد ${selectedMissions.length} مهمة`
+                : `${selectedMissions.length} mission${selectedMissions.length === 1 ? '' : 's'} selected`}
+            </span>
+            <button
+              type="button"
+              onClick={() => setSelectedIds(new Set())}
+              className="font-medium text-slate-600 underline-offset-2 hover:text-slate-900 hover:underline"
+            >
+              {isAr ? 'إلغاء التحديد' : 'Clear selection'}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {canBulkEdit && (
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={openBulkEditModal}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#0F4C81] px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#0B3A63] disabled:opacity-50"
+              >
+                <Pencil className="h-3.5 w-3.5" />
+                {isAr ? 'تعديل جماعي' : 'Bulk Edit'}
+              </button>
+            )}
+            {canBulkDelete && (
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() => {
+                  setBulkFeedback(null);
+                  setBulkDeleteOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-red-300 bg-white px-3 py-1.5 text-xs font-medium text-[#B91C1C] transition-colors hover:bg-red-50 disabled:opacity-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {isAr ? 'حذف المحدد' : 'Delete Selected'}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Spreadsheet / Sheet-Style Grid View */}
       <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
         <div className="max-h-[640px] overflow-auto">
           <table className="w-full border-collapse text-start text-xs">
             <thead className="sticky top-0 z-20 shadow-[0_1px_0_0_#E2E8F0]">
               <tr>
-                <th className="sticky start-0 z-30 w-10 whitespace-nowrap border border-slate-200 bg-slate-100 px-2.5 py-2.5 text-center font-mono text-[11px] font-semibold text-slate-500">
+                {showSelection && (
+                  <th className="sticky start-0 z-30 w-10 whitespace-nowrap border border-slate-200 bg-slate-100 px-2.5 py-2.5 text-center">
+                    <input
+                      ref={selectAllRef}
+                      type="checkbox"
+                      checked={allVisibleSelected}
+                      onChange={toggleSelectAllVisible}
+                      aria-label={isAr ? 'تحديد الكل' : 'Select all visible missions'}
+                      className="h-3.5 w-3.5 cursor-pointer rounded border-slate-300 text-[#0F4C81] focus:ring-[#0F4C81]"
+                    />
+                  </th>
+                )}
+                <th
+                  className={`${
+                    showSelection ? 'sticky start-10 z-30' : 'sticky start-0 z-30'
+                  } w-10 whitespace-nowrap border border-slate-200 bg-slate-100 px-2.5 py-2.5 text-center font-mono text-[11px] font-semibold text-slate-500`}
+                >
                   #
                 </th>
                 {renderSortableHeader('referenceCode', isAr ? 'المرجع' : 'Ref Code')}
@@ -974,7 +1284,7 @@ export function MissionsRegisteredView({
               {filteredAndSortedRows.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={15}
+                    colSpan={showSelection ? 16 : 15}
                     className="border border-slate-200 px-4 py-12 text-center text-xs text-slate-500"
                   >
                     <div>{copy.noData}</div>
@@ -996,10 +1306,37 @@ export function MissionsRegisteredView({
                   const mgr = userMap.get(m.managerId);
                   const cat = emp ? catMap.get(emp.workerCategory) : undefined;
                   const insideEgypt = isInsideEgypt(m.destinationLat, m.destinationLng);
+                  const isSelected = selectedIds.has(m.id);
 
                   return (
-                    <tr key={m.id} className="group hover:bg-[#F8FAFC]">
-                      <td className="sticky start-0 z-10 border border-slate-200 bg-slate-50 px-2.5 py-2 text-center font-mono text-[11px] text-slate-500 tabular-nums group-hover:bg-slate-100">
+                    <tr
+                      key={m.id}
+                      className={`group ${
+                        isSelected ? 'bg-[#EDF4FA]/65' : 'hover:bg-[#F8FAFC]'
+                      }`}
+                    >
+                      {showSelection && (
+                        <td
+                          className={`sticky start-0 z-10 border border-slate-200 px-2.5 py-2 text-center ${
+                            isSelected ? 'bg-[#EDF4FA]' : 'bg-slate-50 group-hover:bg-slate-100'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => toggleSelectOne(m.id)}
+                            aria-label={`${isAr ? 'تحديد المهمة' : 'Select mission'} ${m.referenceCode}`}
+                            className="h-3.5 w-3.5 cursor-pointer rounded border-slate-300 text-[#0F4C81] focus:ring-[#0F4C81]"
+                          />
+                        </td>
+                      )}
+                      <td
+                        className={`${
+                          showSelection ? 'sticky start-10 z-10' : 'sticky start-0 z-10'
+                        } border border-slate-200 px-2.5 py-2 text-center font-mono text-[11px] text-slate-500 tabular-nums ${
+                          isSelected ? 'bg-[#EDF4FA]' : 'bg-slate-50 group-hover:bg-slate-100'
+                        }`}
+                      >
                         {idx + 1}
                       </td>
                       <td className="whitespace-nowrap border border-slate-200 px-3 py-2 font-mono font-semibold text-[#0F4C81] tabular-nums">
@@ -1087,6 +1424,250 @@ export function MissionsRegisteredView({
           </table>
         </div>
       </div>
+
+      {/* Bulk Edit Modal */}
+      {bulkEditOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4"
+          onClick={() => !bulkBusy && setBulkEditOpen(false)}
+        >
+          <form
+            onSubmit={handleConfirmBulkEdit}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg space-y-4 rounded-xl border border-slate-200 bg-white p-6 shadow-xl"
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  {isAr
+                    ? `تعديل جماعي (${selectedMissions.length} مهمة)`
+                    : `Bulk Edit (${selectedMissions.length} missions)`}
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  {isAr
+                    ? 'اختر الحقول التي ترغب في تحديثها فقط؛ الحقول المتروكة دون تغيير لن تتأثر.'
+                    : 'Only selected fields will be updated; untouched fields remain unchanged.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() => setBulkEditOpen(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {!isAdmin && terminalSelectedCount > 0 && (
+              <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                <span>
+                  {isAr
+                    ? `سيتم تخطي ${terminalSelectedCount} مهمة مكتملة/ملغاة/مرفوضة لأن تعديلها مقصور على المشرف العام.`
+                    : `${terminalSelectedCount} completed/cancelled/rejected mission(s) will be skipped (Super Admin only).`}
+                </span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700">
+                  {isAr ? 'الحالة' : 'Status'}
+                </label>
+                <select
+                  value={bulkStatus}
+                  onChange={(e) => setBulkStatus(e.target.value as '' | MissionStatus)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs focus:border-[#0F4C81] focus:outline-none"
+                >
+                  <option value="">{isAr ? '— بدون تغيير —' : '— No change —'}</option>
+                  {ALL_STATUSES.map((st) => (
+                    <option key={st} value={st}>
+                      {STATUS_LABELS[st][locale]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700">
+                  {isAr ? 'الأولوية' : 'Priority'}
+                </label>
+                <select
+                  value={bulkPriority}
+                  onChange={(e) => setBulkPriority(e.target.value as '' | MissionPriority)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs focus:border-[#0F4C81] focus:outline-none"
+                >
+                  <option value="">{isAr ? '— بدون تغيير —' : '— No change —'}</option>
+                  {ALL_PRIORITIES.map((pr) => (
+                    <option key={pr} value={pr}>
+                      {PRIORITY_LABELS[pr][locale]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {isAdmin && (
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700">
+                  {isAr ? 'إعادة تعيين الموظف المكلف' : 'Reassign Assignee'}
+                </label>
+                <select
+                  value={bulkAssigneeId}
+                  onChange={(e) => setBulkAssigneeId(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs focus:border-[#0F4C81] focus:outline-none"
+                >
+                  <option value="">{isAr ? '— بدون تغيير —' : '— No change —'}</option>
+                  {users
+                    .filter((u) => u.status === 'ACTIVE')
+                    .map((u) => (
+                      <option key={u.id} value={u.id}>
+                        {isAr ? u.fullNameAr : u.fullNameEn} ({u.employeeCode})
+                      </option>
+                    ))}
+                </select>
+              </div>
+            )}
+
+            <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={bulkGeofenceEnabled}
+                  onChange={(e) => setBulkGeofenceEnabled(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-300 text-[#0F4C81]"
+                />
+                {isAr ? 'تحديث نطاق السياج الجغرافي (متر)' : 'Update Geofence Radius (meters)'}
+              </label>
+              {bulkGeofenceEnabled && (
+                <input
+                  type="number"
+                  min={25}
+                  max={5000}
+                  value={bulkGeofenceValue}
+                  onChange={(e) => setBulkGeofenceValue(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs tabular-nums focus:border-[#0F4C81] focus:outline-none"
+                />
+              )}
+            </div>
+
+            {bulkStatus && (
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700">
+                  {isAr ? 'ملاحظة سجل الحالة (اختياري)' : 'Status History Note (Optional)'}
+                </label>
+                <input
+                  type="text"
+                  maxLength={200}
+                  value={bulkReason}
+                  onChange={(e) => setBulkReason(e.target.value)}
+                  placeholder={
+                    isAr ? 'سبب التحديث الجماعي...' : 'Reason for bulk status change...'
+                  }
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs focus:border-[#0F4C81] focus:outline-none"
+                />
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() => setBulkEditOpen(false)}
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                {copy.cancel}
+              </button>
+              <button
+                type="submit"
+                disabled={!hasBulkPatchChanges || bulkBusy}
+                className="rounded-lg bg-[#0F4C81] px-4 py-2 text-xs font-medium text-white hover:bg-[#0B3A63] disabled:opacity-50"
+              >
+                {bulkBusy
+                  ? isAr
+                    ? 'جاري التحديث...'
+                    : 'Applying...'
+                  : isAr
+                    ? `تطبيق التعديلات (${selectedMissions.length})`
+                    : `Apply Changes (${selectedMissions.length})`}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Bulk Delete Confirmation Modal */}
+      {bulkDeleteOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4"
+          onClick={() => !bulkBusy && setBulkDeleteOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md space-y-4 rounded-xl border border-slate-200 bg-white p-6 shadow-xl"
+          >
+            <div className="flex items-start gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-red-50 text-[#B91C1C]">
+                <AlertTriangle className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  {isAr
+                    ? `حذف ${selectedMissions.length} مهمة نهائياً؟`
+                    : `Delete ${selectedMissions.length} mission(s) permanently?`}
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-slate-600">
+                  {isAr
+                    ? 'سيتم حذف سجلات المهام المحددة مع مسارات GPS الخاصة بها ولا يمكن التراجع عن هذا الإجراء.'
+                    : 'This permanently deletes the selected mission records and their GPS route history trails. This action cannot be undone.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5 rounded-lg border border-slate-200 bg-slate-50 p-2.5 font-mono text-[11px] text-slate-700">
+              {selectedMissions.slice(0, 6).map((m) => (
+                <span
+                  key={m.id}
+                  className="rounded border border-slate-200 bg-white px-2 py-0.5"
+                >
+                  {m.referenceCode}
+                </span>
+              ))}
+              {selectedMissions.length > 6 && (
+                <span className="px-1 py-0.5 text-slate-500">
+                  +{selectedMissions.length - 6} {isAr ? 'أخرى' : 'more'}
+                </span>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() => setBulkDeleteOpen(false)}
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                {copy.cancel}
+              </button>
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() => void handleConfirmBulkDelete()}
+                className="rounded-lg bg-[#B91C1C] px-4 py-2 text-xs font-medium text-white hover:bg-[#991B1B] disabled:opacity-50"
+              >
+                {bulkBusy
+                  ? isAr
+                    ? 'جاري الحذف...'
+                    : 'Deleting...'
+                  : isAr
+                    ? `تأكيد الحذف (${selectedMissions.length})`
+                    : `Delete ${selectedMissions.length} Mission(s)`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Mission Map Modal */}
       {selectedMapMission && (

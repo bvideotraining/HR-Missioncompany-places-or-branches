@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
-import { Building2, Check, Crosshair, MapPin, Plus, X } from 'lucide-react';
+import { Building2, Check, Crosshair, Languages, Loader2, MapPin, Plus, X } from 'lucide-react';
 import type {
   AppLocale,
   BranchRecord,
@@ -12,6 +12,7 @@ import type {
   WorkerCategoryPolicy,
 } from '../types';
 import { PRIORITY_LABELS, STATUS_LABELS, formatDateTime, t } from '../i18n';
+import { auth } from '../firebase';
 import {
   appendMissionTrailPoint,
   createMissionRecord,
@@ -76,6 +77,11 @@ export function MissionsView({
   // Create form state
   const [titleAr, setTitleAr] = useState('');
   const [titleEn, setTitleEn] = useState('');
+  const [translatingTitle, setTranslatingTitle] = useState(false);
+  const [translateError, setTranslateError] = useState<string | null>(null);
+  const titleEnManuallyEditedRef = useRef(false);
+  const translateAbortRef = useRef<AbortController | null>(null);
+  const translateSeqRef = useRef(0);
   const [descriptionEn, setDescriptionEn] = useState('');
   const [descriptionAr, setDescriptionAr] = useState('');
   const [empId, setEmpId] = useState(
@@ -112,6 +118,107 @@ export function MissionsView({
   useEffect(() => {
     destinationModeRef.current = destinationMode;
   }, [destinationMode]);
+
+  const requestArabicToEnglishTranslation = useCallback(
+    async (arabicText: string, force = false): Promise<string | null> => {
+      const cleaned = arabicText.trim();
+      if (!cleaned || !/[\u0600-\u06FF]/.test(cleaned)) return null;
+      if (!force && titleEnManuallyEditedRef.current) return null;
+
+      translateAbortRef.current?.abort();
+      const controller = new AbortController();
+      translateAbortRef.current = controller;
+      const seq = ++translateSeqRef.current;
+
+      setTranslatingTitle(true);
+      setTranslateError(null);
+      try {
+        const idToken = await auth.currentUser?.getIdToken();
+        if (!idToken) return null;
+
+        const resp = await fetch('/v1/translate', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            text: cleaned,
+            sourceLang: 'ar',
+            targetLang: 'en',
+          }),
+          signal: controller.signal,
+        });
+
+        const payload = (await resp.json().catch(() => ({}))) as {
+          translatedText?: string;
+          error?: string;
+        };
+
+        if (seq !== translateSeqRef.current || controller.signal.aborted) return null;
+
+        if (!resp.ok || !payload.translatedText) {
+          setTranslateError(
+            payload.error ??
+              (isAr ? 'تعذر ترجمة العنوان تلقائياً.' : 'Unable to auto-translate title.')
+          );
+          return null;
+        }
+
+        if (force || !titleEnManuallyEditedRef.current) {
+          setTitleEn(payload.translatedText);
+          if (force) titleEnManuallyEditedRef.current = false;
+        }
+        return payload.translatedText;
+      } catch (err) {
+        if (controller.signal.aborted || seq !== translateSeqRef.current) return null;
+        setTranslateError(
+          err instanceof Error
+            ? err.message
+            : isAr
+              ? 'تعذر ترجمة العنوان تلقائياً.'
+              : 'Unable to auto-translate title.'
+        );
+        return null;
+      } finally {
+        if (seq === translateSeqRef.current) {
+          setTranslatingTitle(false);
+        }
+      }
+    },
+    [isAr]
+  );
+
+  // Debounced auto-translation from Arabic title -> English title
+  useEffect(() => {
+    if (!showCreateModal) return;
+    const cleaned = titleAr.trim();
+    if (!cleaned) {
+      translateAbortRef.current?.abort();
+      setTranslatingTitle(false);
+      setTranslateError(null);
+      if (!titleEnManuallyEditedRef.current) {
+        setTitleEn('');
+      }
+      return;
+    }
+    if (!/[\u0600-\u06FF]/.test(cleaned) || titleEnManuallyEditedRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      void requestArabicToEnglishTranslation(cleaned, false);
+    }, 650);
+
+    return () => window.clearTimeout(timer);
+  }, [titleAr, showCreateModal, requestArabicToEnglishTranslation]);
+
+  useEffect(() => {
+    if (!showCreateModal) {
+      translateAbortRef.current?.abort();
+      setTranslatingTitle(false);
+      setTranslateError(null);
+      titleEnManuallyEditedRef.current = false;
+    }
+  }, [showCreateModal]);
 
   const applyReverseAddressLookup = (lat: number, lng: number) => {
     const fallback = resolveEgyptPlaceLabel(lat, lng);
@@ -457,9 +564,17 @@ export function MissionsView({
 
     setCreating(true);
     try {
+      let resolvedTitleEn = titleEn.trim();
+      if (!resolvedTitleEn && /[\u0600-\u06FF]/.test(titleAr.trim())) {
+        const autoTranslated = await requestArabicToEnglishTranslation(titleAr.trim(), true);
+        if (autoTranslated) {
+          resolvedTitleEn = autoTranslated;
+        }
+      }
+
       const created = await createMissionRecord(authUid, actor, {
-        titleAr: titleAr.trim() || titleEn.trim(),
-        titleEn: titleEn.trim() || titleAr.trim(),
+        titleAr: titleAr.trim() || resolvedTitleEn,
+        titleEn: resolvedTitleEn || titleAr.trim(),
         descriptionAr: descriptionAr.trim() || descriptionEn.trim(),
         descriptionEn: descriptionEn.trim() || descriptionAr.trim(),
         employeeId: assignedEmp.id,
@@ -474,6 +589,8 @@ export function MissionsView({
       setShowCreateModal(false);
       setTitleAr('');
       setTitleEn('');
+      titleEnManuallyEditedRef.current = false;
+      setTranslateError(null);
       setDescriptionAr('');
       setDescriptionEn('');
       setModalError(null);
@@ -771,20 +888,8 @@ export function MissionsView({
               </div>
             )}
 
-            {/* Mission Titles */}
+            {/* Mission Titles (Arabic auto-translates into English) */}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-700">
-                  {isAr ? 'عنوان المهمة (بالإنجليزية)' : 'Title (English)'}
-                </label>
-                <input
-                  required={!titleAr.trim()}
-                  value={titleEn}
-                  onChange={(e) => setTitleEn(e.target.value)}
-                  placeholder="Supplier Inspection"
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-[#0F4C81] focus:outline-none"
-                />
-              </div>
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-700">
                   {isAr ? 'عنوان المهمة (بالعربية)' : 'Title (Arabic)'}
@@ -797,6 +902,48 @@ export function MissionsView({
                   placeholder="معاينة موقع المورد"
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-[#0F4C81] focus:outline-none"
                 />
+              </div>
+              <div>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label className="text-xs font-medium text-slate-700">
+                    {isAr ? 'عنوان المهمة (بالإنجليزية)' : 'Title (English)'}
+                  </label>
+                  <button
+                    type="button"
+                    disabled={translatingTitle || !/[\u0600-\u06FF]/.test(titleAr.trim())}
+                    onClick={() => void requestArabicToEnglishTranslation(titleAr, true)}
+                    className="inline-flex items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] font-medium text-[#0F4C81] hover:bg-[#EDF4FA] disabled:opacity-40"
+                    title={isAr ? 'ترجمة من العربية' : 'Translate from Arabic'}
+                  >
+                    {translatingTitle ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Languages className="h-3 w-3" />
+                    )}
+                    {translatingTitle
+                      ? isAr
+                        ? 'جاري الترجمة...'
+                        : 'Translating...'
+                      : isAr
+                        ? 'ترجمة تلقائية'
+                        : 'Translate'}
+                  </button>
+                </div>
+                <input
+                  required={!titleAr.trim()}
+                  value={titleEn}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setTitleEn(nextVal);
+                    titleEnManuallyEditedRef.current = nextVal.trim().length > 0;
+                    setTranslateError(null);
+                  }}
+                  placeholder="Supplier Inspection"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-[#0F4C81] focus:outline-none"
+                />
+                {translateError && (
+                  <p className="mt-1 text-[11px] text-[#B91C1C]">{translateError}</p>
+                )}
               </div>
             </div>
 

@@ -153,6 +153,17 @@ service cloud.firestore {
         && isBoundedStr(data.updatedAt, 10, 40);
     }
 
+    function isValidAppAbout(data) {
+      return data.keys().hasAll(['appName', 'appVersion', 'ownerName', 'email', 'updatedAt'])
+        && data.keys().hasOnly(['appName', 'appVersion', 'ownerName', 'email', 'updatedAt'])
+        && isBoundedStr(data.appName, 1, 80)
+        && isBoundedStr(data.appVersion, 1, 32)
+        && isBoundedStr(data.ownerName, 1, 120)
+        && isBoundedStr(data.email, 5, 160)
+        && data.email.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$')
+        && isBoundedStr(data.updatedAt, 10, 40);
+    }
+
     function isValidUsernameMap(data, key) {
       return data.keys().hasAll(['username', 'userId', 'authEmail', 'updatedAt'])
         && data.keys().hasOnly(['username', 'userId', 'authEmail', 'updatedAt'])
@@ -565,9 +576,9 @@ service cloud.firestore {
 
     // --- Collection Rules ---
 
-    // Public initialization & self-registration status + app branding/theme (no PII; list denied)
+    // Public initialization & self-registration status + app branding/theme + about info (list denied)
     match /fm_public/{docId} {
-      allow get: if docId == 'status' || docId == 'branding';
+      allow get: if docId == 'status' || docId == 'branding' || (docId == 'about' && isSignedIn());
       allow list: if false;
       allow create: if (
         docId == 'status'
@@ -579,6 +590,10 @@ service cloud.firestore {
         docId == 'branding'
         && isAdmin()
         && isValidAppBranding(incoming())
+      ) || (
+        docId == 'about'
+        && isAdmin()
+        && isValidAppAbout(incoming())
       );
       allow update: if (
         docId == 'status'
@@ -590,6 +605,10 @@ service cloud.firestore {
         docId == 'branding'
         && isAdmin()
         && isValidAppBranding(incoming())
+      ) || (
+        docId == 'about'
+        && isAdmin()
+        && isValidAppAbout(incoming())
       );
       allow delete: if false;
     }
